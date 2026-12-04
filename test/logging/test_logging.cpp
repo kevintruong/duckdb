@@ -1,6 +1,7 @@
 #include "catch.hpp"
 #include "test_helpers.hpp"
 #include "duckdb.hpp"
+#include "duckdb/common/thread.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
@@ -285,3 +286,106 @@ TEST_CASE("Add LogType with VARCHAR type", "[logging][.]") {
 
 	REQUIRE_NOTHROW(log_manager.RegisterLogType(make_uniq<CorrectLogType>()));
 }
+
+TEST_CASE("Memory log scans pack partial flushes into full output chunks", "[logging]") {
+	DuckDB db(nullptr);
+	auto sink = db.instance->GetLogManager().GetLogSink();
+	sink->Truncate();
+	const idx_t row_count = STANDARD_VECTOR_SIZE + 1;
+	auto message = [](idx_t i) {
+		return string(15 + i % 37, static_cast<char>('a' + i % 26));
+	};
+	for (idx_t i = 0; i < row_count; i++) {
+		RegisteredLoggingContext context {i, LoggingContext(LogContextScope::CONNECTION)};
+		context.context.connection_id = i + 42;
+		sink->WriteLogEntry(timestamp_t {}, LogLevel::LOG_INFO, "packing", message(i), context);
+		sink->Flush(LoggingTargetTable::LOG_ENTRIES);
+		sink->Flush(LoggingTargetTable::LOG_CONTEXTS);
+	}
+
+	for (const auto table : {LoggingTargetTable::LOG_ENTRIES, LoggingTargetTable::LOG_CONTEXTS}) {
+		CAPTURE(table == LoggingTargetTable::LOG_ENTRIES);
+		auto state = sink->CreateScanState(table);
+		sink->InitializeScan(*state);
+		DataChunk chunk;
+		chunk.Initialize(Allocator::DefaultAllocator(), LogSink::GetSchema(table));
+		idx_t seen = 0;
+		while (sink->Scan(*state, chunk)) {
+			REQUIRE(chunk.size() == MinValue<idx_t>(row_count - seen, STANDARD_VECTOR_SIZE));
+			for (idx_t i = 0; i < chunk.size(); i++) {
+				const auto row = seen + i;
+				REQUIRE(chunk.GetValue(0, i).GetValue<uint64_t>() == row);
+				if (table == LoggingTargetTable::LOG_ENTRIES) {
+					REQUIRE(chunk.GetValue(4, i).ToString() == message(row));
+				} else {
+					REQUIRE(chunk.GetValue(2, i).GetValue<uint64_t>() == row + 42);
+				}
+			}
+			seen += chunk.size();
+		}
+		REQUIRE(seen == row_count);
+	}
+}
+
+#ifndef DUCKDB_NO_THREADS
+TEST_CASE("Memory log writers publish complete sequences alongside a pinned scan", "[logging]") {
+	DuckDB db(nullptr);
+	auto sink = db.instance->GetLogManager().GetLogSink();
+	sink->Truncate();
+	RegisteredLoggingContext seed {0, LoggingContext(LogContextScope::DATABASE)};
+	sink->WriteLogEntry(timestamp_t {}, LogLevel::LOG_INFO, "concurrent", "seed", seed);
+	sink->FlushAll();
+	auto old = sink->CreateScanState(LoggingTargetTable::LOG_ENTRIES);
+	sink->InitializeScan(*old);
+
+	const idx_t count_per_writer = 32;
+	atomic<idx_t> ready {0};
+	std::exception_ptr errors[2];
+	auto write = [&](idx_t writer) {
+		try {
+			ready.fetch_add(1);
+			while (ready.load() != 2) {
+				std::this_thread::yield();
+			}
+			RegisteredLoggingContext context {writer + 1, LoggingContext(LogContextScope::CONNECTION)};
+			for (idx_t i = 0; i < count_per_writer; i++) {
+				sink->WriteLogEntry(timestamp_t {}, LogLevel::LOG_INFO, "concurrent", to_string(i), context);
+				sink->FlushAll();
+			}
+		} catch (...) {
+			errors[writer] = std::current_exception();
+		}
+	};
+	thread worker(write, 0);
+	write(1);
+	worker.join();
+	for (auto &error : errors) {
+		if (error) {
+			std::rethrow_exception(error);
+		}
+	}
+
+	DataChunk chunk;
+	chunk.Initialize(Allocator::DefaultAllocator(), LogSink::GetSchema(LoggingTargetTable::LOG_ENTRIES));
+	REQUIRE(sink->Scan(*old, chunk));
+	REQUIRE(chunk.size() == 1);
+	REQUIRE(chunk.GetValue(4, 0).ToString() == "seed");
+	REQUIRE_FALSE(sink->Scan(*old, chunk));
+
+	auto fresh = sink->CreateScanState(LoggingTargetTable::LOG_ENTRIES);
+	sink->InitializeScan(*fresh);
+	idx_t seen[3] {};
+	while (sink->Scan(*fresh, chunk)) {
+		for (idx_t i = 0; i < chunk.size(); i++) {
+			auto context_id = chunk.GetValue(0, i).GetValue<uint64_t>();
+			REQUIRE(context_id < 3);
+			auto expected = context_id == 0 ? "seed" : to_string(seen[context_id]);
+			REQUIRE(chunk.GetValue(4, i).ToString() == expected);
+			seen[context_id]++;
+		}
+	}
+	REQUIRE(seen[0] == 1);
+	REQUIRE(seen[1] == count_per_writer);
+	REQUIRE(seen[2] == count_per_writer);
+}
+#endif
