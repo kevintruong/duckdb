@@ -91,6 +91,10 @@ string ExpressionTypeToString(ExpressionType type) {
 		return "NULLIF";
 	case ExpressionType::OPERATOR_COALESCE:
 		return "COALESCE";
+	case ExpressionType::LIST_QUANTIFIER:
+		return "LIST_QUANTIFIER";
+	case ExpressionType::QUANTIFIED_LIST_UNNEST:
+		return "QUANTIFIED_LIST_UNNEST";
 	case ExpressionType::OPERATOR_TRY:
 		return "TRY";
 	case ExpressionType::OPERATOR_HAS_ERROR:
@@ -133,6 +137,8 @@ string ExpressionTypeToString(ExpressionType type) {
 		return "QUANTIFIER";
 	case ExpressionType::ANCHOR:
 		return "ANCHOR";
+	case ExpressionType::CASE_OPERAND:
+		return "CASE_OPERAND";
 	case ExpressionType::BOUND_REF:
 		return "BOUND_REF";
 	case ExpressionType::BOUND_COLUMN_REF:
@@ -236,6 +242,8 @@ string ExpressionClassToString(ExpressionClass type) {
 		return "BOUND_PARAMETER";
 	case ExpressionClass::PATTERN:
 		return "PATTERN";
+	case ExpressionClass::BOUND_CASE_OPERAND:
+		return "BOUND_CASE_OPERAND";
 	case ExpressionClass::BOUND_REF:
 		return "BOUND_REF";
 	case ExpressionClass::BOUND_SUBQUERY:

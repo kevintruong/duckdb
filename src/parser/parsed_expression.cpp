@@ -10,17 +10,21 @@
 namespace duckdb {
 
 bool ParsedExpression::IsAggregate() const {
-	bool is_aggregate = false;
-	ParsedExpressionIterator::EnumerateChildren(
-	    *this, [&](const ParsedExpression &child) { is_aggregate |= child.IsAggregate(); });
-	return is_aggregate;
+	for (auto &child : ParsedExpressionIterator::ChildrenInScope(*this)) {
+		if (child.IsAggregate()) {
+			return true;
+		}
+	}
+	return false;
 }
 
 bool ParsedExpression::IsWindow() const {
-	bool is_window = false;
-	ParsedExpressionIterator::EnumerateChildren(*this,
-	                                            [&](const ParsedExpression &child) { is_window |= child.IsWindow(); });
-	return is_window;
+	for (auto &child : ParsedExpressionIterator::ChildrenInScope(*this)) {
+		if (child.IsWindow()) {
+			return true;
+		}
+	}
+	return false;
 }
 
 bool ParsedExpression::IsScalar() const {
@@ -112,6 +116,12 @@ void ParsedExpression::VerifyDeserialized() {
 		return SerializationException("Failed to deserialize %s expression: %s",
 		                              EnumUtil::ToString(GetExpressionClass()), reason);
 	};
+	if (GetExpressionType() == ExpressionType::QUANTIFIED_LIST_UNNEST) {
+		throw invalid("binder-only UNNEST");
+	}
+	if (GetExpressionType() == ExpressionType::LIST_QUANTIFIER && GetExpressionClass() != ExpressionClass::OPERATOR) {
+		throw invalid("a list quantifier must be an operator expression");
+	}
 	for (auto &child : ChildrenMutable()) {
 		if (!child) {
 			throw invalid("missing child expression");
@@ -121,6 +131,11 @@ void ParsedExpression::VerifyDeserialized() {
 	case ExpressionClass::COLUMN_REF:
 		if (Cast<ColumnRefExpression>().ColumnNames().empty()) {
 			throw invalid("no column names");
+		}
+		for (auto &column_name : Cast<ColumnRefExpression>().ColumnNames()) {
+			if (column_name.empty()) {
+				throw invalid("empty column name");
+			}
 		}
 		break;
 	case ExpressionClass::COMPARISON:
@@ -137,16 +152,27 @@ void ParsedExpression::VerifyDeserialized() {
 			throw invalid("no children");
 		}
 		break;
-	case ExpressionClass::OPERATOR:
-		if (!IsValidOperator(GetExpressionType(), Cast<OperatorExpression>().GetChildren().size())) {
+	case ExpressionClass::OPERATOR: {
+		auto &children = Cast<OperatorExpression>().GetChildren();
+		if (GetExpressionType() == ExpressionType::LIST_QUANTIFIER) {
+			if (children.size() != 1 || children[0]->GetExpressionClass() != ExpressionClass::COMPARISON) {
+				throw invalid("a list quantifier requires one comparison");
+			}
+			auto comparison_type = children[0]->GetExpressionType();
+			if (comparison_type == ExpressionType::COMPARE_DISTINCT_FROM ||
+			    comparison_type == ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
+				throw invalid("unsupported quantified comparison");
+			}
+			break;
+		}
+		if (!IsValidOperator(GetExpressionType(), children.size())) {
 			throw invalid("invalid operator type " + EnumUtil::ToString(GetExpressionType()) + " for " +
-			              to_string(Cast<OperatorExpression>().GetChildren().size()) + " children");
+			              to_string(children.size()) + " children");
 		}
 		break;
+	}
 	case ExpressionClass::CASE:
-		if (Cast<CaseExpression>().CaseChecks().empty()) {
-			throw invalid("no WHEN clauses");
-		}
+		Cast<CaseExpression>().VerifyShape();
 		break;
 	case ExpressionClass::FUNCTION:
 		if (!Cast<FunctionExpression>().OrderBy()) {

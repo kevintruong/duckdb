@@ -490,8 +490,9 @@ void Binder::NormalizeFilterStarExpression(ParsedExpression &expr) {
 		}
 	}
 
-	ParsedExpressionIterator::EnumerateChildren(expr,
-	                                            [&](ParsedExpression &child) { NormalizeFilterStarExpression(child); });
+	for (auto &child : ParsedExpressionIterator::ChildrenInScopeMutable(expr)) {
+		NormalizeFilterStarExpression(*child);
+	}
 }
 
 void Binder::NormalizeFilterStarExpressions(SelectNode &statement) {
@@ -529,10 +530,8 @@ void Binder::NormalizeFilterStarExpressions(SelectNode &statement) {
 }
 
 Identifier Binder::GetExpressionName(const ParsedExpression &expr) {
-	if (!expr.GetAlias().empty()) {
-		return expr.GetAlias();
-	}
-	return expr.GetName();
+	auto alias = SelectNode::ProjectionAlias(expr);
+	return alias.empty() ? expr.GetName() : alias;
 }
 
 BoundStatement Binder::BindSelectNode(SelectNode &statement, BoundStatement from_table) {
@@ -653,6 +652,8 @@ BoundStatement Binder::BindSelectNode(SelectNode &statement, BoundStatement from
 				throw BinderException("UNNEST of struct cannot be used in GROUP BY clause");
 			}
 			D_ASSERT(bound_expr->GetReturnType().id() != LogicalTypeId::INVALID);
+
+			bind_state.RegisterCaseGroup(*parsed_copy, *bound_expr, ProjectionIndex(i));
 
 			// the group and the first(x) aggregate below are separate expression trees, so we need our own
 			// copy - it must be made before pushing the collation, which can replace the expression
@@ -817,6 +818,10 @@ BoundStatement Binder::BindSelectNode(SelectNode &statement, BoundStatement from
 	for (auto &entry : group_by_all_groups) {
 		auto group_copy = bind_state.original_expressions[entry.first]->Copy();
 		bind_state.group_map[*group_copy] = entry.second;
+		if (group_copy->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+			bind_state.has_compound_groups = true;
+		}
+		bind_state.RegisterCaseGroup(*group_copy, *result.groups.group_expressions[entry.second], entry.second);
 		bind_state.unbound_groups.push_back(std::move(group_copy));
 	}
 

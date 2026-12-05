@@ -17,6 +17,10 @@ namespace duckdb {
 
 class ParsedExpressionIterator {
 public:
+	//! Children evaluated in the enclosing query. A quantified list operand belongs to its own UNNEST subquery.
+	static ConstChildrenView ChildrenInScope(const ParsedExpression &expr);
+	static ChildrenView ChildrenInScopeMutable(ParsedExpression &expr);
+
 	static void EnumerateChildren(const ParsedExpression &expression,
 	                              const std::function<void(const ParsedExpression &child)> &callback);
 	static void EnumerateChildren(ParsedExpression &expr, const std::function<void(ParsedExpression &child)> &callback);
@@ -30,6 +34,11 @@ public:
 	EnumerateQueryNodeChildren(QueryNode &node,
 	                           const std::function<void(unique_ptr<ParsedExpression> &child)> &expr_callback,
 	                           const std::function<void(TableRef &ref)> &ref_callback = DefaultRefCallback);
+
+	//! Also visit expressions in structural clauses and table-reference inputs of a stored query.
+	static void
+	EnumerateAllQueryNodeChildren(QueryNode &node,
+	                              const std::function<void(unique_ptr<ParsedExpression> &child)> &expr_callback);
 
 	static void
 	EnumerateQueryNodeModifiers(QueryNode &node,

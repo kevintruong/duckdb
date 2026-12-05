@@ -1406,8 +1406,8 @@ PEGTransformerFactory::TransformInfixOtherOperatorExpression(PEGTransformer &tra
 			// Map operator string to ExpressionType (INVALID if not a comparison operator)
 			auto expression_type = OperatorToExpressionType(op_string);
 
-			auto subquery_expr = make_uniq<SubqueryExpression>();
 			if (other_operator_expr.is_subquery) {
+				auto subquery_expr = make_uniq<SubqueryExpression>();
 				if (expression_type == ExpressionType::INVALID) {
 					throw ParserException("ANY and ALL operators require one of =,<>,>,<,>=,<= comparisons!");
 				}
@@ -1435,32 +1435,17 @@ PEGTransformerFactory::TransformInfixOtherOperatorExpression(PEGTransformer &tra
 					                                regex_negated, regex_case_insensitive, is_any);
 					continue;
 				}
-				// left=ANY(right)
-				// we turn this into left=ANY((SELECT UNNEST(right)))
 				if (expression_type == ExpressionType::INVALID) {
 					throw ParserException("Unsupported comparison \"%s\" for ANY/ALL subquery", op_string);
 				}
-				auto select_statement = make_uniq<SelectStatement>();
-				auto select_node = make_uniq<SelectNode>();
-				vector<unique_ptr<ParsedExpression>> children;
-				children.push_back(std::move(right_expr));
-
-				select_node->select_list.push_back(make_uniq<FunctionExpression>("UNNEST", std::move(children)));
-				select_node->from_table = make_uniq<EmptyTableRef>();
-				select_statement->node = std::move(select_node);
-				subquery_expr->SubqueryMutable() = std::move(select_statement);
-				subquery_expr->GetSubqueryTypeMutable() = SubqueryType::ANY;
-				subquery_expr->GetChildMutable() = std::move(expr);
-				subquery_expr->GetComparisonTypeMutable() = expression_type;
+				auto comparison = make_uniq<ComparisonExpression>(is_any ? expression_type
+				                                                         : NegateComparisonExpression(expression_type),
+				                                                  std::move(expr), std::move(right_expr));
+				auto quantified = make_uniq<OperatorExpression>(ExpressionType::LIST_QUANTIFIER, std::move(comparison));
 				if (!is_any) {
-					// ALL sublink is equivalent to NOT(ANY) with inverted comparison
-					// e.g. [= ALL()] is equivalent to [NOT(<> ANY())]
-					// first invert the comparison type
-					subquery_expr->GetComparisonTypeMutable() =
-					    NegateComparisonExpression(subquery_expr->GetComparisonType());
-					return make_uniq<OperatorExpression>(ExpressionType::OPERATOR_NOT, std::move(subquery_expr));
+					return make_uniq<OperatorExpression>(ExpressionType::OPERATOR_NOT, std::move(quantified));
 				}
-				return std::move(subquery_expr);
+				return std::move(quantified);
 			}
 		} else {
 			auto other_operator = std::move(other_operator_expr.op.name);
@@ -2850,20 +2835,15 @@ unique_ptr<ParsedExpression> PEGTransformerFactory::TransformSimpleCaseExpressio
     PEGTransformer &transformer, unique_ptr<ParsedExpression> expression, vector<SimpleCaseCheck> simple_case_when_then,
     optional<unique_ptr<ParsedExpression>> case_else) {
 	auto result = make_uniq<CaseExpression>();
-	for (auto &case_expr : simple_case_when_then) {
-		vector<unique_ptr<ParsedExpression>> comparisons;
-		for (auto &when : case_expr.when) {
-			comparisons.push_back(ApplyComparisonTail(expression->Copy(), std::move(when)));
-		}
-		CaseCheck new_case;
-		if (comparisons.size() == 1) {
-			new_case.when_expr = std::move(comparisons[0]);
-		} else {
-			new_case.when_expr =
-			    make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_OR, std::move(comparisons));
-		}
-		new_case.then_expr = std::move(case_expr.then_expr);
-		result->CaseChecksMutable().push_back(std::move(new_case));
+	if (simple_case_when_then.size() == 1 && simple_case_when_then[0].when.size() == 1) {
+		auto &arm = simple_case_when_then[0];
+		CaseCheck check;
+		check.when_expr = ApplyComparisonTail(std::move(expression), std::move(arm.when[0]));
+		check.then_expr = std::move(arm.then_expr);
+		result->CaseChecksMutable().push_back(std::move(check));
+	} else {
+		result->CaseOperandMutable() = std::move(expression);
+		result->SimpleChecksMutable() = std::move(simple_case_when_then);
 	}
 	SetCaseElse(*result, std::move(case_else));
 	return std::move(result);

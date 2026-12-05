@@ -115,15 +115,27 @@ unique_ptr<ParsedExpression> BetweenExpression::Deserialize(Deserializer &deseri
 }
 
 void CaseExpression::Serialize(Serializer &serializer) const {
+	if (!serializer.ShouldSerialize(StorageVersion::V2_1_0) && UseLegacySerialization()) {
+		LegacySerialize(serializer);
+		return;
+	}
 	ParsedExpression::Serialize(serializer);
 	serializer.WritePropertyWithDefault<vector<CaseCheck>>(200, "case_checks", case_checks);
 	serializer.WritePropertyWithDefault<unique_ptr<ParsedExpression>>(201, "else_expr", else_expr);
+	if (serializer.ShouldSerialize(StorageVersion::V2_1_0)) {
+		serializer.WritePropertyWithDefault<unique_ptr<ParsedExpression>>(202, "case_operand", case_operand);
+	}
+	if (serializer.ShouldSerialize(StorageVersion::V2_1_0)) {
+		serializer.WritePropertyWithDefault<vector<SimpleCaseCheck>>(203, "simple_checks", simple_checks);
+	}
 }
 
 unique_ptr<ParsedExpression> CaseExpression::Deserialize(Deserializer &deserializer) {
 	auto result = duckdb::unique_ptr<CaseExpression>(new CaseExpression());
 	deserializer.ReadPropertyWithDefault<vector<CaseCheck>>(200, "case_checks", result->case_checks);
 	deserializer.ReadPropertyWithDefault<unique_ptr<ParsedExpression>>(201, "else_expr", result->else_expr);
+	deserializer.ReadPropertyWithDefault<unique_ptr<ParsedExpression>>(202, "case_operand", result->case_operand);
+	deserializer.ReadPropertyWithDefault<vector<SimpleCaseCheck>>(203, "simple_checks", result->simple_checks);
 	return std::move(result);
 }
 
@@ -281,23 +293,6 @@ unique_ptr<ParsedExpression> StarExpression::Deserialize(Deserializer &deseriali
 	auto rename_list = deserializer.ReadPropertyWithExplicitDefault<qualified_column_map_t<Identifier>>(207, "rename_list", qualified_column_map_t<Identifier>());
 	auto result = StarExpression::DeserializeStarExpression(std::move(relation_name), exclude_list, std::move(replace_list), columns, std::move(expr), unpacked, qualified_exclude_list, std::move(rename_list));
 	return result;
-}
-
-void SubqueryExpression::Serialize(Serializer &serializer) const {
-	ParsedExpression::Serialize(serializer);
-	serializer.WriteProperty<SubqueryType>(200, "subquery_type", subquery_type);
-	serializer.WritePropertyWithDefault<unique_ptr<SelectStatement>>(201, "subquery", subquery);
-	serializer.WritePropertyWithDefault<unique_ptr<ParsedExpression>>(202, "child", child);
-	serializer.WriteProperty<ExpressionType>(203, "comparison_type", comparison_type);
-}
-
-unique_ptr<ParsedExpression> SubqueryExpression::Deserialize(Deserializer &deserializer) {
-	auto result = duckdb::unique_ptr<SubqueryExpression>(new SubqueryExpression());
-	deserializer.ReadProperty<SubqueryType>(200, "subquery_type", result->subquery_type);
-	deserializer.ReadPropertyWithDefault<unique_ptr<SelectStatement>>(201, "subquery", result->subquery);
-	deserializer.ReadPropertyWithDefault<unique_ptr<ParsedExpression>>(202, "child", result->child);
-	deserializer.ReadProperty<ExpressionType>(203, "comparison_type", result->comparison_type);
-	return std::move(result);
 }
 
 void TypeExpression::Serialize(Serializer &serializer) const {
