@@ -512,8 +512,12 @@ unique_ptr<BaseStatistics> ParquetReader::GetStatistics(ClientContext &context, 
 }
 
 double ParquetReader::GetProgressInFile(ClientContext &context) {
+	const auto num_rows = NumRows();
+	if (num_rows == 0) {
+		return 100.0;
+	}
 	auto read_rows = rows_read.load();
-	return 100.0 * (static_cast<double>(read_rows) / static_cast<double>(NumRows()));
+	return 100.0 * (static_cast<double>(read_rows) / static_cast<double>(num_rows));
 }
 
 void ParquetMultiFileInfo::GetVirtualColumns(ClientContext &, MultiFileBindData &, virtual_column_map_t &result) {
@@ -596,6 +600,18 @@ void ParquetReader::PrepareScan(ClientContext &context, GlobalTableFunctionState
 	InitializeScan(context, lstate.scan_state, lstate.group_index);
 }
 
+optional_idx ParquetReader::GetReadAheadRowCount(const LocalTableFunctionState &lstate_p) const {
+	if (deletion_filter || (filters && filters->HasFilters())) {
+		return {};
+	}
+	const auto &lstate = lstate_p.Cast<ParquetReadLocalState>();
+	const auto row_count = GetFileMetadata()->row_groups[lstate.group_index].num_rows;
+	if (row_count < 0) {
+		return {};
+	}
+	return NumericCast<idx_t>(row_count);
+}
+
 AsyncResult ParquetReader::ScheduleIO(ClientContext &context, GlobalTableFunctionState &gstate_p,
                                       LocalTableFunctionState &lstate_p) {
 	auto &gstate = gstate_p.Cast<ParquetReadGlobalState>();
@@ -614,6 +630,10 @@ AsyncResult ParquetReader::ScheduleIO(ClientContext &context, GlobalTableFunctio
 void ParquetReader::FinishFile(ClientContext &context, GlobalTableFunctionState &gstate_p) {
 	auto &gstate = gstate_p.Cast<ParquetReadGlobalState>();
 	gstate.row_group_index = 0;
+}
+
+optional_idx ParquetReader::GetScanAffinity(LocalTableFunctionState &lstate) {
+	return GetScanAffinity(lstate.Cast<ParquetReadLocalState>().scan_state);
 }
 
 AsyncResult ParquetReader::Scan(ClientContext &context, GlobalTableFunctionState &gstate_p,

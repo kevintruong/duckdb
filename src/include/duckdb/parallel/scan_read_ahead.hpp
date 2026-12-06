@@ -92,6 +92,8 @@ struct ScanReadAheadJob {
 	shared_ptr<ReadAheadJobCompletion> io_completion;
 	//! Budget charge for this job's I/O and scan metadata
 	idx_t budget_charge = 0;
+	//! Rows covered by this job, if the reader knows its cardinality.
+	optional_idx row_count;
 
 protected:
 	//! Derived destructors must settle I/O before destroying any state referenced by pending reads.
@@ -169,23 +171,28 @@ class ScanReadAhead {
 public:
 	ScanReadAhead(ClientContext &context, ScanReadAheadPolicy policy, idx_t read_ahead_depth,
 	              unique_ptr<ManagedAsyncMemoryGovernor> memory_governor, bool prefetch_enabled = true,
-	              idx_t shard_count = 1, idx_t scan_concurrency = 0);
+	              idx_t shard_count = 1, idx_t scan_concurrency = 0, optional_idx auto_row_limit = {});
 	~ScanReadAhead();
 
 	//! Create a driver with a fixed scheduling policy; prefetch also requires async threads and read_ahead_depth.
-	//! -1 means automatic mode, unlimited depth with the backlog bounded by a temp-memory reservation.
+	//! -1 uses a temp-memory reservation to bound the backlog.
+	//! Automatic ordered read-ahead uses a row budget or grows its admission window on claims.
 	//! Without prefetch, ordered scans need no driver; affinity scans retain their fixed assignment window.
 	static unique_ptr<ScanReadAhead> Create(ClientContext &context, ScanReadAheadPolicy policy, bool prefetch = true,
-	                                        idx_t shard_count = 1, idx_t scan_concurrency = 0);
+	                                        idx_t shard_count = 1, idx_t scan_concurrency = 0,
+	                                        optional_idx auto_row_limit = {});
+	bool TracksRowLimit() const {
+		return track_row_limit;
+	}
 	bool PrefetchEnabled() const {
 		return prefetch_enabled;
 	}
 
 public:
-	//! Claims the next job and schedules its I/O, filling io_tasks when the I/O was detached to the pool.
+	//! Claims the next job and prepares its I/O, returning pending tasks and already-prepared bytes together.
 	//! Returns null when there are no more jobs to produce.
 	//! Ordered callbacks must assign the job's batch index, densely from 0 in claim order.
-	using ProduceJobCallback = std::function<unique_ptr<ScanReadAheadJob>(vector<unique_ptr<AsyncTask>> &io_tasks)>;
+	using ProduceJobCallback = std::function<unique_ptr<ScanReadAheadJob>(AsyncResult &io)>;
 
 	//! Settle the claimed job's scheduled I/O, blocking until it completed, and release its budget charge
 	void WaitForJob(ScanReadAheadJob &job);
@@ -193,10 +200,11 @@ public:
 	//! On PARKED the caller retains a job to settle with WaitForJob after resumption.
 	ScanReadAheadAcquire AcquireJob(ClientContext &context, TableFunctionInput &data_p,
 	                                const ProduceJobCallback &claim_and_schedule, unique_ptr<ScanReadAheadJob> &job);
-	//! Acquire ready work by locality. On PARKED the caller holds no job and retries after resumption.
+	//! Acquire ready work by locality, reserving estimated reader-state memory before producing jobs.
+	//! On PARKED the caller holds no job and retries after resumption.
 	ScanReadAheadAcquire AcquireReadyJob(ClientContext &context, TableFunctionInput &input,
 	                                     const ProduceJobCallback &produce, unique_ptr<ScanReadAheadJob> &job,
-	                                     idx_t local_shard);
+	                                     idx_t local_shard, idx_t estimated_job_memory = 0);
 
 	//! Push an error onto the async executor
 	void PushError(ErrorData error);
@@ -219,14 +227,14 @@ private:
 	static idx_t JobWindow(ScanReadAheadPolicy policy, idx_t read_ahead_depth, idx_t scan_concurrency);
 	//! Settles the reservation taken by TryReserveSlot
 	struct ProducerReservation {
-		explicit ProducerReservation(ScanReadAhead &read_ahead, idx_t count)
-		    : read_ahead(read_ahead), remaining(count) {
+		explicit ProducerReservation(ScanReadAhead &read_ahead, idx_t count, idx_t reserved_bytes_per_job)
+		    : read_ahead(read_ahead), remaining(count), reserved_bytes_per_job(reserved_bytes_per_job) {
 		}
 		~ProducerReservation() {
 			if (remaining) {
 				read_ahead.active_jobs.fetch_sub(remaining);
-				if (read_ahead.MinimumJobCharge()) {
-					read_ahead.pending_budget_charge -= remaining * read_ahead.MinimumJobCharge();
+				if (reserved_bytes_per_job) {
+					read_ahead.pending_budget_charge -= remaining * reserved_bytes_per_job;
 				}
 			}
 			--read_ahead.active_producers;
@@ -242,17 +250,21 @@ private:
 
 		ScanReadAhead &read_ahead;
 		idx_t remaining;
+		const idx_t reserved_bytes_per_job;
 	};
 
+	//! Whether to fill the ordered queue before claiming another job.
+	bool OrderedQueueNeedsMore() const;
 	//! Try to produce one job into the queue.
 	bool TryProduceJob(const ProduceJobCallback &claim_and_schedule);
-	bool TryProduceBatch(const ProduceJobCallback &claim_and_schedule, idx_t local_shard);
-	idx_t ReserveBatch();
+	bool TryProduceBatch(const ProduceJobCallback &claim_and_schedule, idx_t local_shard, idx_t reserved_bytes_per_job);
+	idx_t ReserveBatch(idx_t reserved_bytes_per_job);
 	idx_t MinimumJobCharge() const;
 	bool TryParkForProgress(TableFunctionInput &input, idx_t epoch);
 	void ResumeScan(const InterruptState &interrupt_state);
-	void ScheduleReadyJob(unique_ptr<ScanReadAheadJob> job, vector<unique_ptr<AsyncTask>> io_tasks,
-	                      ProducerReservation &reservation);
+	//! Consume the preparation result and establish the job's charge before scheduling any of its tasks.
+	vector<unique_ptr<AsyncTask>> TakeJobIO(ScanReadAheadJob &job, AsyncResult io, idx_t reserved_job_memory = 0);
+	void ScheduleReadyJob(unique_ptr<ScanReadAheadJob> job, AsyncResult io, ProducerReservation &reservation);
 	//! Takes ownership of a completed job's reservation, publishing or retiring it exactly once.
 	void CompleteJob(unique_ptr<ScanReadAheadJob> job);
 	void RetireJob(idx_t budget_charge);
@@ -274,13 +286,13 @@ private:
 		return !pending_jobs.empty();
 	}
 	//! The number of jobs that may be in flight under the current budget
-	idx_t ReservationDepth(idx_t pending_bytes) const;
+	idx_t ReservationDepth(idx_t pending_bytes, idx_t next_job_memory = 0) const;
 	//! Refresh the grant if the next job needs more room, and log the current budget.
-	void UpdateBudget();
+	void UpdateBudget(optional_ptr<const ProducerReservation> reservation = nullptr);
 	//! Reserve an in-flight job slot for producing a job
 	bool TryReserveSlot();
 	//! Schedule the job's I/O and admit the job to the queue
-	void PushJob(unique_ptr<ScanReadAheadJob> job, vector<unique_ptr<AsyncTask>> io_tasks);
+	void PushJob(unique_ptr<ScanReadAheadJob> job, AsyncResult io);
 	//! Release a read-ahead slot
 	void ReleaseSlot();
 	//! Wake a thread waiting for another thread to push a job, release a slot or finish producing, or all of them
@@ -306,10 +318,12 @@ private:
 private:
 	ClientContext &context;
 	const bool prefetch_enabled;
-	//! Admission window, fixed together with the scheduling policy at construction.
+	//! Maximum admission window for the selected scheduling policy.
 	const idx_t job_window;
 	//! Async memory governor
 	unique_ptr<ManagedAsyncMemoryGovernor> memory_governor;
+	//! Automatic ordered admission grows on claims when a reliable row budget is unavailable.
+	atomic<idx_t> reservation_window;
 	//! Maximum files opening or open ahead of decoding
 	const idx_t open_window;
 	//! Maximum files held open by all scans, a share of the file descriptor limit
@@ -319,6 +333,9 @@ private:
 
 	mutable mutex lock;
 	deque<unique_ptr<ScanReadAheadJob>> ready_queue;
+	const bool track_row_limit;
+	//! Row demand remaining after the admitted prefix, protected by lock.
+	optional_idx remaining_rows;
 	const unique_ptr<ScanAffinityQueue> affinity;
 	//! Jobs pushed out of order, held back until all earlier batch indexes are admitted to the queue
 	map<idx_t, unique_ptr<ScanReadAheadJob>> pending_jobs;

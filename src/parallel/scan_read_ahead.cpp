@@ -2,6 +2,7 @@
 #include "duckdb/parallel/scan_read_ahead.hpp"
 
 #include "duckdb/common/file_system.hpp"
+#include "duckdb/common/vector_size.hpp"
 #include "duckdb/execution/executor.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/logging/log_type.hpp"
@@ -216,14 +217,18 @@ idx_t ScanReadAhead::JobWindow(ScanReadAheadPolicy policy, idx_t read_ahead_dept
 
 ScanReadAhead::ScanReadAhead(ClientContext &context, ScanReadAheadPolicy policy, idx_t read_ahead_depth,
                              unique_ptr<ManagedAsyncMemoryGovernor> memory_governor_p, bool prefetch_enabled_p,
-                             idx_t shard_count, idx_t scan_concurrency)
+                             idx_t shard_count, idx_t scan_concurrency, optional_idx auto_row_limit)
     : context(context), prefetch_enabled(prefetch_enabled_p),
       job_window(JobWindow(policy, read_ahead_depth, scan_concurrency)), memory_governor(std::move(memory_governor_p)),
+      reservation_window(
+          memory_governor && policy == ScanReadAheadPolicy::ORDERED && !auto_row_limit.IsValid() ? 1 : job_window),
       open_window(MaxValue<idx_t>(TaskScheduler::GetScheduler(context).NumberOfAsyncThreads() * 2,
                                   memory_governor ? 0 : read_ahead_depth)),
-      open_file_budget(GetOpenFileBudget(context)),
+      open_file_budget(GetOpenFileBudget(context)), track_row_limit(auto_row_limit.IsValid()),
+      remaining_rows(auto_row_limit),
       affinity(policy == ScanReadAheadPolicy::AFFINITY ? make_uniq<ScanAffinityQueue>(shard_count) : nullptr) {
 	D_ASSERT(read_ahead_depth > 0);
+	D_ASSERT(!track_row_limit || policy == ScanReadAheadPolicy::ORDERED);
 	if (affinity && memory_governor) {
 		memory_governor->UpdateReservation(MINIMUM_AFFINITY_JOB_CHARGE * AFFINITY_WINDOW);
 	}
@@ -241,7 +246,8 @@ void ScanReadAhead::CancelAndDrain() {
 }
 
 unique_ptr<ScanReadAhead> ScanReadAhead::Create(ClientContext &context, ScanReadAheadPolicy policy, bool prefetch,
-                                                idx_t shard_count, idx_t scan_concurrency) {
+                                                idx_t shard_count, idx_t scan_concurrency,
+                                                optional_idx auto_row_limit) {
 	const auto configured_depth = Settings::Get<ReadAheadDepthSetting>(context);
 	prefetch = prefetch && TaskScheduler::GetScheduler(context).NumberOfAsyncThreads() > 0 && configured_depth != 0;
 	if (!prefetch) {
@@ -252,10 +258,12 @@ unique_ptr<ScanReadAhead> ScanReadAhead::Create(ClientContext &context, ScanRead
 		return nullptr;
 	}
 	if (configured_depth < 0) {
-		// automatic mode, unlimited depth, the backlog is bounded by a temp-memory reservation instead
+		if (auto_row_limit.IsValid() && auto_row_limit.GetIndex() > STANDARD_VECTOR_SIZE) {
+			auto_row_limit.SetInvalid();
+		}
 		return make_uniq<ScanReadAhead>(context, policy, NumericLimits<idx_t>::Maximum(),
 		                                make_uniq<ManagedAsyncMemoryGovernor>(context.GetContext()), true, shard_count,
-		                                scan_concurrency);
+		                                scan_concurrency, auto_row_limit);
 	}
 	return make_uniq<ScanReadAhead>(context, policy, NumericCast<idx_t>(configured_depth), nullptr, true, shard_count,
 	                                scan_concurrency);
@@ -269,11 +277,19 @@ idx_t ScanReadAhead::MinimumJobCharge() const {
 	return memory_governor ? MINIMUM_AFFINITY_JOB_CHARGE : 0;
 }
 
-idx_t ScanReadAhead::ReserveBatch() {
-	const auto minimum = MinimumJobCharge();
+idx_t ScanReadAhead::ReserveBatch(idx_t minimum) {
 	auto reserved = PRODUCE_BATCH;
-	const auto previous_bytes = minimum ? pending_budget_charge.fetch_add(reserved * minimum) : 0;
-	const auto depth = ReservationDepth(previous_bytes);
+	idx_t previous_bytes = 0;
+	if (minimum) {
+		previous_bytes = pending_budget_charge.load();
+		do {
+			const auto budget = backlog_budget.load();
+			const auto affordable = previous_bytes < budget ? (budget - previous_bytes) / minimum : 0;
+			// Keep the single-job progress allowance, without reserving an unaffordable batch of reader states.
+			reserved = MinValue<idx_t>(PRODUCE_BATCH, MaxValue<idx_t>(affordable, 1));
+		} while (!pending_budget_charge.compare_exchange_weak(previous_bytes, previous_bytes + reserved * minimum));
+	}
+	const auto depth = ReservationDepth(previous_bytes, minimum);
 	auto count = active_jobs.load(std::memory_order_relaxed);
 	while (count < depth) {
 		const auto slots = MinValue<idx_t>(reserved, depth - count);
@@ -291,29 +307,32 @@ idx_t ScanReadAhead::ReserveBatch() {
 	return 0;
 }
 
-bool ScanReadAhead::TryProduceBatch(const ProduceJobCallback &produce, idx_t local_shard) {
+bool ScanReadAhead::TryProduceBatch(const ProduceJobCallback &produce, idx_t local_shard,
+                                    idx_t reserved_bytes_per_job) {
 	ThrowIfError();
 	if (IsDone()) {
 		return false;
 	}
-	const auto count = ReserveBatch();
+	const auto count = ReserveBatch(reserved_bytes_per_job);
 	if (!count) {
 		return false;
 	}
-	ProducerReservation reservation(*this, count);
+	ProducerReservation reservation(*this, count, reserved_bytes_per_job);
 	try {
 		for (idx_t i = 0; i < count; i++) {
 			ThrowIfError();
-			vector<unique_ptr<AsyncTask>> io_tasks;
-			auto job = produce(io_tasks);
+			AsyncResult io(SourceResultType::HAVE_MORE_OUTPUT);
+			auto job = produce(io);
 			if (!job) {
 				ThrowIfError();
 				SetDone();
 				break;
 			}
 			job->producer_shard = local_shard;
-			ScheduleReadyJob(std::move(job), std::move(io_tasks), reservation);
-			if (pending_budget_charge.load() >= backlog_budget.load()) {
+			ScheduleReadyJob(std::move(job), std::move(io), reservation);
+			const auto unproduced = reservation.remaining * reserved_bytes_per_job;
+			const auto next_job_memory = reservation.remaining ? reserved_bytes_per_job : 0;
+			if (ReservationDepth(pending_budget_charge.load() - unproduced, next_job_memory) == 1) {
 				break;
 			}
 		}
@@ -329,22 +348,35 @@ bool ScanReadAhead::TryProduceBatch(const ProduceJobCallback &produce, idx_t loc
 	return true;
 }
 
-void ScanReadAhead::ScheduleReadyJob(unique_ptr<ScanReadAheadJob> job, vector<unique_ptr<AsyncTask>> io_tasks,
-                                     ProducerReservation &reservation) {
-	const auto minimum = MinimumJobCharge();
-	job->budget_charge = memory_governor ? MaxValue<idx_t>(minimum, job->GetMemoryUsage()) : 0;
+vector<unique_ptr<AsyncTask>> ScanReadAhead::TakeJobIO(ScanReadAheadJob &job, AsyncResult io,
+                                                       idx_t reserved_job_memory) {
+	auto io_size = io.GetPreparedIOSize();
+	auto io_tasks = io.ExtractAsyncTasks();
 	for (auto &task : io_tasks) {
-		if (memory_governor) {
-			job->budget_charge += task->GetIOSize();
-		}
+		io_size += task->GetIOSize();
 	}
+	if (affinity) {
+		job.budget_charge =
+		    memory_governor
+		        ? MaxValue<idx_t>(MaxValue(MinimumJobCharge(), reserved_job_memory), job.GetMemoryUsage()) + io_size
+		        : 0;
+	} else {
+		job.budget_charge = MaxValue<idx_t>(MINIMUM_ORDERED_JOB_CHARGE, io_size);
+	}
+	return io_tasks;
+}
+
+void ScanReadAhead::ScheduleReadyJob(unique_ptr<ScanReadAheadJob> job, AsyncResult io,
+                                     ProducerReservation &reservation) {
+	const auto minimum = reservation.reserved_bytes_per_job;
+	auto io_tasks = TakeJobIO(*job, std::move(io), minimum);
 	if (io_tasks.empty()) {
 		if (job->budget_charge > minimum) {
 			pending_budget_charge += job->budget_charge - minimum;
 		}
 		reservation.Commit();
 		try {
-			UpdateBudget();
+			UpdateBudget(&reservation);
 		} catch (...) {
 			RetireJob(job->budget_charge);
 			throw;
@@ -374,7 +406,7 @@ void ScanReadAhead::ScheduleReadyJob(unique_ptr<ScanReadAheadJob> job, vector<un
 	reservation.Commit();
 	completion->OwnJob(*this, std::move(job));
 	try {
-		UpdateBudget();
+		UpdateBudget(&reservation);
 		DUCKDB_LOG(context, AsyncTaskScheduleLogType, "READ_AHEAD", read_tasks.size());
 		executor->ScheduleTasks(std::move(read_tasks));
 	} catch (std::exception &ex) {
@@ -436,11 +468,13 @@ bool ScanReadAhead::TryParkForProgress(TableFunctionInput &input, idx_t epoch) {
 
 ScanReadAheadAcquire ScanReadAhead::AcquireReadyJob(ClientContext &context, TableFunctionInput &input,
                                                     const ProduceJobCallback &produce,
-                                                    unique_ptr<ScanReadAheadJob> &job, idx_t local_shard) {
+                                                    unique_ptr<ScanReadAheadJob> &job, idx_t local_shard,
+                                                    idx_t estimated_job_memory) {
 	D_ASSERT(affinity && !job);
+	const auto reserved_bytes_per_job = memory_governor ? MaxValue(MinimumJobCharge(), estimated_job_memory) : 0;
 	while (true) {
 		const auto epoch = ProgressEpoch();
-		TryProduceBatch(produce, local_shard);
+		TryProduceBatch(produce, local_shard, reserved_bytes_per_job);
 		ThrowIfError();
 		if (affinity->TryPop(local_shard, job)) {
 			ReleaseSlot();
@@ -453,7 +487,7 @@ ScanReadAheadAcquire ScanReadAhead::AcquireReadyJob(ClientContext &context, Tabl
 			return ScanReadAheadAcquire::EXHAUSTED;
 		}
 		context.InterruptCheck();
-		if (!IsDone() && active_jobs.load() < ReservationDepth(pending_budget_charge.load())) {
+		if (!IsDone() && active_jobs.load() < ReservationDepth(pending_budget_charge.load(), reserved_bytes_per_job)) {
 			continue;
 		}
 		if (input.results_execution_mode == AsyncResultsExecutionMode::TASK_EXECUTOR && input.interrupt_state &&
@@ -471,22 +505,31 @@ ScanReadAheadAcquire ScanReadAhead::AcquireReadyJob(ClientContext &context, Tabl
 	}
 }
 
+bool ScanReadAhead::OrderedQueueNeedsMore() const {
+	if (!track_row_limit) {
+		return true;
+	}
+	lock_guard<mutex> guard(lock);
+	// Refill an empty queue if a consumer still asks for a job.
+	return !remaining_rows.IsValid() || remaining_rows.GetIndex() > 0 || ready_queue.empty();
+}
+
 bool ScanReadAhead::TryProduceJob(const ProduceJobCallback &claim_and_schedule) {
 	ThrowIfError();
 	if (IsDone() || !TryReserveSlot()) {
 		return false;
 	}
-	ProducerReservation reservation(*this, 1);
+	ProducerReservation reservation(*this, 1, MinimumJobCharge());
 	try {
-		vector<unique_ptr<AsyncTask>> io_tasks;
-		auto job = claim_and_schedule(io_tasks);
+		AsyncResult io(SourceResultType::HAVE_MORE_OUTPUT);
+		auto job = claim_and_schedule(io);
 		if (!job) {
 			// an async open that failed while we were claiming must fail the scan, not quiet-finish it
 			ThrowIfError();
 			SetDone();
 			return false;
 		}
-		PushJob(std::move(job), std::move(io_tasks));
+		PushJob(std::move(job), std::move(io));
 		reservation.Commit();
 	} catch (std::exception &ex) {
 		PushError(ErrorData(ex));
@@ -522,6 +565,10 @@ unique_ptr<ScanReadAheadJob> ScanReadAhead::ClaimJob() {
 	}
 	auto job = std::move(ready_queue.front());
 	ready_queue.pop_front();
+	const auto window = reservation_window.load(std::memory_order_relaxed);
+	if (window < job_window) {
+		reservation_window.store(window + 1, std::memory_order_relaxed);
+	}
 	ReleaseSlot();
 	NotifyProgress(false);
 	return job;
@@ -552,7 +599,7 @@ ScanReadAheadAcquire ScanReadAhead::AcquireJob(ClientContext &context, TableFunc
 	while (true) {
 		const auto epoch = ProgressEpoch();
 		// keep the queue full before claiming
-		while (TryProduceJob(claim_and_schedule)) {
+		while (OrderedQueueNeedsMore() && TryProduceJob(claim_and_schedule)) {
 		}
 		job = ClaimJob();
 		if (!job && IsDone() && !HasActiveProducers()) {
@@ -598,17 +645,24 @@ void ScanReadAhead::SetDone() {
 	done = true;
 }
 
-idx_t ScanReadAhead::ReservationDepth(idx_t pending_bytes) const {
+idx_t ScanReadAhead::ReservationDepth(idx_t pending_bytes, idx_t next_job_memory) const {
 	// Keep one job in flight while over budget so a consumer can still make progress.
-	const bool over_budget = pending_bytes >= backlog_budget.load() || ReadAheadOpenFile::Count() >= open_file_budget;
-	return over_budget ? 1 : job_window;
+	const auto budget = backlog_budget.load();
+	const bool over_budget = pending_bytes >= budget || next_job_memory > budget - pending_bytes ||
+	                         ReadAheadOpenFile::Count() >= open_file_budget;
+	return over_budget ? 1 : reservation_window.load(std::memory_order_relaxed);
 }
 
-void ScanReadAhead::UpdateBudget() {
-	const auto minimum = MinimumJobCharge();
-	if (memory_governor && pending_budget_charge.load() + minimum > backlog_budget.load()) {
+void ScanReadAhead::UpdateBudget(optional_ptr<const ProducerReservation> reservation) {
+	const auto minimum = reservation ? reservation->reserved_bytes_per_job : MinimumJobCharge();
+	const auto unproduced = reservation ? reservation->remaining * minimum : 0;
+	// Unproduced slots already fit the grant. Grow for prepared work and its next job, not speculative batch slots.
+	auto requested_bytes = [&]() {
+		return pending_budget_charge.load() - unproduced + minimum;
+	};
+	if (memory_governor && requested_bytes() > backlog_budget.load()) {
 		lock_guard<mutex> guard(lock);
-		memory_governor->UpdateReservation(pending_budget_charge.load() + minimum);
+		memory_governor->UpdateReservation(requested_bytes());
 		backlog_budget = memory_governor->BackpressureBudget();
 	}
 	DUCKDB_LOG(context, ReadAheadBudgetLogType, pending_budget_charge.load(), backlog_budget.load(),
@@ -632,17 +686,16 @@ bool ScanReadAhead::TryReserveSlot() {
 	return true;
 }
 
-void ScanReadAhead::PushJob(unique_ptr<ScanReadAheadJob> job, vector<unique_ptr<AsyncTask>> io_tasks) {
+void ScanReadAhead::PushJob(unique_ptr<ScanReadAheadJob> job, AsyncResult io) {
+	auto io_tasks = TakeJobIO(*job, std::move(io));
 	auto completion = make_shared_ptr<ReadAheadJobCompletion>(executor);
 	job->io_completion = completion;
 	// wrap all reads before scheduling any, a wrapped task settles the completion even when scheduling throws
 	vector<unique_ptr<BaseExecutorTask>> read_tasks;
 	read_tasks.reserve(io_tasks.size());
 	for (auto &task : io_tasks) {
-		job->budget_charge += task->GetIOSize();
 		read_tasks.push_back(make_uniq<ReadAheadIOTask>(*executor, std::move(task), completion));
 	}
-	job->budget_charge = MaxValue<idx_t>(job->budget_charge, MINIMUM_ORDERED_JOB_CHARGE);
 	// the minimum charge was taken by TryReserveSlot, charge the remainder
 	pending_budget_charge += job->budget_charge - MINIMUM_ORDERED_JOB_CHARGE;
 	// schedule the reads detached on the async pool right away, logged under their own label
@@ -658,6 +711,18 @@ void ScanReadAhead::PushJob(unique_ptr<ScanReadAheadJob> job, vector<unique_ptr<
 	}
 	idx_t admitted = 0;
 	while (!pending_jobs.empty() && pending_jobs.begin()->first == next_batch_index) {
+		if (remaining_rows.IsValid()) {
+			const auto rows = pending_jobs.begin()->second->row_count;
+			if (rows.IsValid()) {
+				const auto remaining = remaining_rows.GetIndex();
+				remaining_rows = remaining - MinValue(remaining, rows.GetIndex());
+			} else {
+				remaining_rows.SetInvalid();
+				if (memory_governor) {
+					reservation_window.store(1, std::memory_order_relaxed);
+				}
+			}
+		}
 		ready_queue.push_back(std::move(pending_jobs.begin()->second));
 		pending_jobs.erase(pending_jobs.begin());
 		next_batch_index++;

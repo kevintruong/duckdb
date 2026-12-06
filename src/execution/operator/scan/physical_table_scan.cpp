@@ -88,6 +88,7 @@ public:
 		if (op.function.init_local) {
 			TableFunctionInitInput input(op.bind_data.get(), op.column_ids, op.projection_ids,
 			                             gstate.GetTableFilters(op), op.extra_info.sample_options, &op);
+			input.read_ahead_row_limit = op.read_ahead_row_limit;
 			if (context.pipeline && context.pipeline->GetSource().get() == &op && context.pipeline->GetSink()) {
 				input.execution_order = context.pipeline->GetExecutionOrder();
 				input.max_threads = context.pipeline->GetMaxThreads();
@@ -304,7 +305,7 @@ void AddProjectionNames(const ColumnIndex &index, const string &name, const Logi
 string PhysicalTableScan::GetFilterInfo(const TableFilterSet &filter_set) const {
 	string filters_info;
 	bool first_item = true;
-	for (auto &f : filter_set) {
+	for (auto &f : filter_set.ColumnFilters()) {
 		auto filter_idx = f.GetIndex();
 		auto &filter = f.Filter().Cast<ExpressionFilter>();
 		if (filter_idx < column_ids.size()) {
