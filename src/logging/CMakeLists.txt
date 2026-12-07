@@ -3,6 +3,7 @@ add_library_unity(
   OBJECT
   log_manager.cpp
   log_sink.cpp
+  in_memory_log_sink.cpp
   log_types.cpp
   logger.cpp
   logging.cpp)
