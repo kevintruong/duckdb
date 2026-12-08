@@ -110,6 +110,20 @@ BindResult ExpressionBinder::BindOperatorAsFunction(OperatorExpression &op, cons
                                                     vector<unique_ptr<Expression>> children) {
 	if (binder.GetBindingMode() == BindingMode::EXTRACT_NAMES ||
 	    binder.GetBindingMode() == BindingMode::EXTRACT_QUALIFIED_NAMES) {
+		// Dotted field references carry a constant member name. Preserve nested STRUCT metadata.
+		if (op.GetExpressionType() == ExpressionType::STRUCT_EXTRACT &&
+		    children[0]->GetReturnType().id() == LogicalTypeId::STRUCT &&
+		    children[1]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+			auto &key = children[1]->Cast<BoundConstantExpression>().GetValue();
+			if (key.type().id() == LogicalTypeId::VARCHAR && !key.IsNull()) {
+				const auto name = Identifier(StringValue::Get(key));
+				for (auto &field : StructType::GetChildTypes(children[0]->GetReturnType())) {
+					if (field.first == name && field.second.id() == LogicalTypeId::STRUCT) {
+						return BindResult(make_uniq<BoundConstantExpression>(Value(field.second)));
+					}
+				}
+			}
+		}
 		return BindResult(make_uniq<BoundConstantExpression>(Value(LogicalType::SQLNULL)));
 	}
 	FunctionExpression lookup(function_name, vector<unique_ptr<ParsedExpression>>());

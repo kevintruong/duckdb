@@ -7,6 +7,7 @@
 #include "duckdb/common/assert.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/function/function_binder.hpp"
+#include "duckdb/function/scalar/struct_functions.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/expression/lambda_expression.hpp"
 #include "duckdb/parser/expression/operator_expression.hpp"
@@ -414,8 +415,11 @@ BindResult ExpressionBinder::BindFunction(FunctionExpression &function, ScalarFu
 	if (error.HasError()) {
 		return BindResult(std::move(error));
 	}
-	if (binder.GetBindingMode() == BindingMode::EXTRACT_NAMES ||
-	    binder.GetBindingMode() == BindingMode::EXTRACT_QUALIFIED_NAMES) {
+	const auto mode = binder.GetBindingMode();
+	const bool extract_names = mode == BindingMode::EXTRACT_NAMES || mode == BindingMode::EXTRACT_QUALIFIED_NAMES;
+	// The built-in struct constructor computes member metadata from its already bound arguments.
+	if (extract_names &&
+	    (func.name != StructPackFun::Name || !func.internal || !func.ParentCatalog().IsSystemCatalog())) {
 		return BindResult(make_uniq<BoundConstantExpression>(Value(LogicalType::SQLNULL)));
 	}
 
@@ -427,6 +431,12 @@ BindResult ExpressionBinder::BindFunction(FunctionExpression &function, ScalarFu
 	for (idx_t i = 0; i < function.GetArgumentsMutable().size(); i++) {
 		auto &arg = function.GetArgumentsMutable()[i];
 		auto bound_arg = std::move(bound_children[i]);
+		const auto &argument = arg.GetExpression();
+		if (extract_names && !arg.HasName() && !bound_arg->GetAlias().IsSet() &&
+		    argument.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+			// Inert column values retain the names captured by struct_pack.
+			bound_arg->SetAlias(argument.Cast<ColumnRefExpression>().GetColumnName());
+		}
 		if (function.IsLegacyFunctionCall()) {
 			arguments.emplace_back(Identifier(), std::move(bound_arg));
 		} else {
@@ -455,6 +465,9 @@ BindResult ExpressionBinder::BindFunction(FunctionExpression &function, ScalarFu
 	if (!result) {
 		error.AddQueryLocation(function);
 		error.Throw();
+	}
+	if (extract_names) {
+		return BindResult(make_uniq<BoundConstantExpression>(Value(result->GetReturnType())));
 	}
 	if (result->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
 		auto &bound_function = result->Cast<BoundFunctionExpression>();
