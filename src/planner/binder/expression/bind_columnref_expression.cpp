@@ -83,6 +83,22 @@ BindResult ExpressionBinder::BindExpression(ColumnRefExpression &col_ref_p, idx_
                                             unique_ptr<ParsedExpression> &expr_ptr) {
 	if (binder.GetBindingMode() == BindingMode::EXTRACT_NAMES ||
 	    binder.GetBindingMode() == BindingMode::EXTRACT_QUALIFIED_NAMES) {
+		// Projected columns are already qualified. Keep the STRUCT shape for a later star expansion.
+		if (col_ref_p.IsQualified()) {
+			auto copy = col_ref_p.Copy();
+			auto &column = copy->Cast<ColumnRefExpression>();
+			for (idx_t scope = 0; scope < ScopeCount(); scope++) {
+				auto result = ScopeAt(scope).binder.bind_context.BindColumn(column, depth + scope);
+				if (result.HasError()) {
+					continue;
+				}
+				const auto &type = result.expression->GetReturnType();
+				if (type.id() == LogicalTypeId::STRUCT) {
+					return BindResult(make_uniq<BoundConstantExpression>(Value(type)));
+				}
+				break;
+			}
+		}
 		return BindResult(make_uniq<BoundConstantExpression>(Value(LogicalType::SQLNULL)));
 	}
 
