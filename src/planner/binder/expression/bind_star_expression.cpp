@@ -533,7 +533,7 @@ static bool HasStarOutsideMacro(Binder &binder, ParsedExpression &expr, const St
 	return has_star;
 }
 
-void Binder::ExpandStarExpression(unique_ptr<ParsedExpression> expr,
+bool Binder::ExpandStarExpression(unique_ptr<ParsedExpression> expr,
                                   vector<unique_ptr<ParsedExpression>> &new_select_list) {
 	TryTransformStarLike(expr);
 
@@ -546,7 +546,7 @@ void Binder::ExpandStarExpression(unique_ptr<ParsedExpression> expr,
 		// no star expression: add it as-is
 		D_ASSERT(!star);
 		new_select_list.push_back(std::move(expr));
-		return;
+		return false;
 	}
 	D_ASSERT(star);
 	vector<unique_ptr<ParsedExpression>> star_list;
@@ -556,7 +556,8 @@ void Binder::ExpandStarExpression(unique_ptr<ParsedExpression> expr,
 	vector<reference<ParsedExpression>> ancestors;
 	auto bind_unmatched_replacements =
 	    extract_names && !star->ReplaceList().empty() && HasStarOutsideMacro(*this, *expr, *star, ancestors);
-	bind_context.GenerateAllColumnExpressions(*star, star_list, bind_unmatched_replacements);
+	auto has_unknown_column_count =
+	    bind_context.GenerateAllColumnExpressions(*star, star_list, bind_unmatched_replacements);
 
 	unique_ptr<duckdb_re2::RE2> regex;
 	if (star->Expression()) {
@@ -671,7 +672,7 @@ void Binder::ExpandStarExpression(unique_ptr<ParsedExpression> expr,
 		}
 		ReplaceUnpackedStarExpression(expr, star_list, copied_star, regex.get());
 		new_select_list.push_back(std::move(expr));
-		return;
+		return false;
 	}
 	for (idx_t i = 0; i < star_list.size(); i++) {
 		auto new_expr = expr->Copy();
@@ -691,13 +692,16 @@ void Binder::ExpandStarExpression(unique_ptr<ParsedExpression> expr,
 		}
 		new_select_list.push_back(std::move(new_expr));
 	}
+	return has_unknown_column_count;
 }
 
-void Binder::ExpandStarExpressions(vector<unique_ptr<ParsedExpression>> &select_list,
+bool Binder::ExpandStarExpressions(vector<unique_ptr<ParsedExpression>> &select_list,
                                    vector<unique_ptr<ParsedExpression>> &new_select_list) {
+	bool has_unknown_column_count = false;
 	for (auto &select_element : select_list) {
-		ExpandStarExpression(std::move(select_element), new_select_list);
+		has_unknown_column_count |= ExpandStarExpression(std::move(select_element), new_select_list);
 	}
+	return has_unknown_column_count;
 }
 
 } // namespace duckdb
