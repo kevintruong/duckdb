@@ -160,9 +160,13 @@ class ExtensionLinkageTest(unittest.TestCase):
                     if fragment["role"] == "libraries"
                 )
 
+            parquet_libraries = libraries("parquet_loadable_extension")
+            self.assertIn("parquet_extension", parquet_libraries)
+            self.assertEqual("duckdb_static" in parquet_libraries, static_build, parquet_libraries)
             tpcds_libraries = libraries("tpcds_loadable_extension")
-            self.assertIn("tpcds_extension", tpcds_libraries)
-            self.assertEqual("duckdb_static" in tpcds_libraries, static_build, tpcds_libraries)
+            self.assertIn("duckdb_cpp_api_loadable", tpcds_libraries)
+            self.assertNotIn("tpcds_extension", tpcds_libraries)
+            self.assertNotIn("duckdb_static", tpcds_libraries)
             test_libraries = libraries("test_loadable_extension")
             self.assertEqual("duckdb_static" in test_libraries, static_build, test_libraries)
             for extension in ("core_functions_extension", "tpcds_extension"):
@@ -209,13 +213,17 @@ class ExtensionLinkageTest(unittest.TestCase):
                 )
                 for name in ("shell", "test_loadable_extension"):
                     linked = libraries(name).replace("\\", "/")
-                    self.assertLess(linked.index(test_prebuilt_archive), linked.index("test_helpers"), linked)
+                    # CMake can also put a copy of test_helpers before the prebuilt archive.
+                    after_archive = linked[linked.index(test_prebuilt_archive) + len(test_prebuilt_archive) :]
+                    self.assertIn("test_helpers", after_archive, linked)
                     if (
                         name == "shell"
                         or (name == "test_loadable_extension" and static_build)
                         or sys.platform == "win32"
                     ):
-                        self.assertLess(linked.index("test_helpers"), linked.rindex("duckdb_static"), linked)
+                        self.assertLess(
+                            after_archive.index("test_helpers"), after_archive.rindex("duckdb_static"), linked
+                        )
             if sanitized and not thread_sanitizer and (force_assert or force_debug or build_type == "Debug"):
                 for name in ("test_extension", "shell"):
                     compile_flags = " ".join(
