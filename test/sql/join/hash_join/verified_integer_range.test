@@ -24,7 +24,17 @@ SELECT count(*) FROM probe p JOIN keys b ON p.k=b.k WHERE CAST(p.v AS INTEGER)=4
 3
 
 statement ok
+SET threads=4;
+
+# Parallel workers may receive nonadjacent row groups from the same dense build.
+query I
+SELECT count(*) FROM probe p JOIN keys b ON p.k=b.k WHERE CAST(p.v AS INTEGER)=42;
+----
+3
+
+statement ok
 CALL disable_logging();
+SET threads=1;
 
 # A NULL build key cannot match an ordinary equality. Adding an invalid value on a matching key must still raise.
 statement ok
@@ -86,7 +96,7 @@ SELECT count(*), sum(p.k) FROM probe p JOIN keys b ON p.k=b.k;
 7	4000004
 
 query I
-SELECT NOT getvariable('check_range') OR count(*)>0
+SELECT NOT getvariable('check_range') OR count(*)=2
 FROM duckdb_logs_parsed('PhysicalOperator')
 WHERE class='PhysicalHashJoin' AND event='Lookup' AND info['backend']='range';
 ----
