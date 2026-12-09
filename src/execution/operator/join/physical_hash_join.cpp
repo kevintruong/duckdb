@@ -1077,11 +1077,15 @@ public:
 	}
 
 	void ExecuteDirectly() {
-		ExecuteHashJoinTableInitTask(sink, 0U, sink.hash_table->capacity);
+		if (sink.hash_table->capacity) {
+			ExecuteHashJoinTableInitTask(sink, 0U, sink.hash_table->capacity);
+		}
 	}
 
 	void Schedule() override {
-		SetTasks(GetTasks());
+		if (sink.hash_table->capacity) {
+			SetTasks(GetTasks());
+		}
 	}
 	static constexpr const idx_t MINIMUM_ENTRIES_PER_TASK = 131072;
 

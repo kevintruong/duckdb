@@ -187,6 +187,11 @@ void JoinHashTable::FinishInitWithLayout(shared_ptr<TupleDataLayout> published_l
 		                      : PerfectHashJoinTable::Type::ROWS;
 		perfect_hash_candidate = PerfectHashJoinTable::Create(equality_types[0].InternalType(), type,
 		                                                      null_values_are_equal[0], track_matches);
+		if (perfect_hash_candidate && join_type == JoinType::INNER && conditions.size() == 1 &&
+		    conditions[0].GetComparisonType() == ExpressionType::COMPARE_EQUAL &&
+		    equality_types[0] == LogicalType::INTEGER && !residual_predicate && build_types.empty()) {
+			perfect_hash_candidate->integer_range.possible = true;
+		}
 	}
 
 	// Initialize the row matcher that are used for filtering during the probing only if there are non-equality preds
@@ -1528,7 +1533,7 @@ bool JoinHashTable::TryInitializePerfectHashTable() {
 			backend = "bitmap";
 			break;
 		case PerfectHashJoinTable::Type::ROWS:
-			backend = "direct";
+			backend = UsesIntegerRange() ? "range" : "direct";
 			break;
 		case PerfectHashJoinTable::Type::DICTIONARY:
 			throw InternalException("Dictionary lookup must be initialized from row pointers");
@@ -1632,7 +1637,10 @@ void JoinHashTable::Finalize(idx_t chunk_idx_from, idx_t chunk_idx_to, bool para
 		do {
 			auto &chunk_state = iterator.GetChunkState();
 			InitializeMatchFlags(chunk_state.row_locations);
-			has_chains |= perfect_hash_table->Insert(chunk_state.row_locations, *layout_ptr, pointer_offset, parallel);
+			if (!UsesIntegerRange()) {
+				has_chains |=
+				    perfect_hash_table->Insert(chunk_state.row_locations, *layout_ptr, pointer_offset, parallel);
+			}
 			if (prefix_range_states) {
 				InsertPrefixRangeChunk(chunk_state, iterator.GetCurrentChunkCount(), *prefix_range_states,
 				                       *key_filter_scratch, prefix_range_parallel);
@@ -1739,6 +1747,14 @@ bool JoinHashTable::TryProbePerfectHashTable(ScanStructure &scan_structure, Data
 	return false;
 }
 
+bool JoinHashTable::UsesIntegerRange() const {
+	return perfect_hash_table && perfect_hash_table->integer_range.possible;
+}
+
+bool JoinHashTable::UsesMembershipLookup() const {
+	return UsesIntegerRange() || membership_lookup == MembershipLookup::ENABLED;
+}
+
 void JoinHashTable::TryEnableExactMembershipLookup() {
 	if (membership_lookup != MembershipLookup::CANDIDATE) {
 		return;
@@ -1764,11 +1780,13 @@ void JoinHashTable::TryEnableExactMembershipLookup() {
 
 void JoinHashTable::Probe(ScanStructure &scan_structure, DataChunk &keys, TupleDataChunkState &key_state,
                           ProbeState &probe_state, optional_ptr<Vector> precomputed_hashes) {
-	if (membership_lookup == MembershipLookup::ENABLED) {
+	if (UsesMembershipLookup()) {
 		scan_structure.is_null = false;
 		scan_structure.finished = false;
 		scan_structure.count =
-		    GetPrefixRangeFilter(0)->LookupKeys(keys.data[0], scan_structure.sel_vector, keys.size());
+		    UsesIntegerRange()
+		        ? perfect_hash_table->integer_range.Select(keys.data[0], scan_structure.sel_vector)
+		        : GetPrefixRangeFilter(0)->LookupKeys(keys.data[0], scan_structure.sel_vector, keys.size());
 		scan_structure.local_probe_matches += scan_structure.count;
 		return;
 	}
@@ -2092,7 +2110,7 @@ void ScanStructure::Next(DataChunk &keys, DataChunk &probe_data, DataChunk &resu
 	}
 	switch (ht.join_type) {
 	case JoinType::INNER:
-		if (ht.membership_lookup == JoinHashTable::MembershipLookup::ENABLED) {
+		if (ht.UsesMembershipLookup()) {
 			NextMembershipJoin(keys, probe_data, result);
 		} else if (ht.UsesDictionaryLookup()) {
 			NextDictionaryJoin(probe_data, result);
@@ -2467,7 +2485,7 @@ void ScanStructure::NextDictionaryJoin(DataChunk &probe_data, DataChunk &result)
 }
 
 void ScanStructure::NextMembershipJoin(DataChunk &keys, DataChunk &probe_data, DataChunk &result) {
-	D_ASSERT(ht.membership_lookup == JoinHashTable::MembershipLookup::ENABLED);
+	D_ASSERT(ht.UsesMembershipLookup());
 	if (count > 0) {
 		ProjectProbeColumns(probe_data, sel_vector, count, result, count == probe_data.size());
 		// Any RHS output is the equality key, which is identical to the matched probe key.
@@ -3105,9 +3123,29 @@ void JoinHashTable::MergePerfectHashBounds(const vector<reference<JoinHashTable>
 	if (!perfect_hash_candidate) {
 		return;
 	}
+	auto &range = perfect_hash_candidate->integer_range;
+	vector<pair<int64_t, int64_t>> intervals;
 	for (const auto &ht : local_hts) {
-		D_ASSERT(ht.get().perfect_hash_candidate);
-		perfect_hash_candidate->MergeBounds(*ht.get().perfect_hash_candidate);
+		auto &candidate = *ht.get().perfect_hash_candidate;
+		perfect_hash_candidate->MergeBounds(candidate);
+		const auto &local = candidate.integer_range;
+		range.possible &= local.possible;
+		if (range.possible && local.begin != local.end) {
+			intervals.insert(intervals.end(), local.completed_runs.begin(), local.completed_runs.end());
+			intervals.emplace_back(local.begin, local.end);
+		}
+	}
+	if (!range.possible || intervals.empty()) {
+		return;
+	}
+	std::sort(intervals.begin(), intervals.end());
+	range.begin = range.end = intervals.front().first;
+	for (const auto &interval : intervals) {
+		if (interval.first != range.end) {
+			range.possible = false;
+			return;
+		}
+		range.end = interval.second;
 	}
 }
 
@@ -3550,7 +3588,7 @@ bool JoinHashTable::UsesDictionaryLookup() const {
 
 idx_t JoinHashTable::GetDictionaryReservationSize(const PhysicalHashJoin &op, bool external,
                                                   idx_t probe_cardinality) const {
-	if (membership_lookup == MembershipLookup::ENABLED) {
+	if (UsesMembershipLookup()) {
 		return 0;
 	}
 	// External rounds invalidate pointers; surviving dictionaries already own the payload representation.

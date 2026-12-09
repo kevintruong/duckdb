@@ -667,6 +667,8 @@ private:
 	//! An exact first-key filter is only usable for membership after finalize proves the join eligible.
 	enum class MembershipLookup { DISABLED, CANDIDATE, ENABLED };
 	MembershipLookup membership_lookup = MembershipLookup::DISABLED;
+	bool UsesIntegerRange() const;
+	bool UsesMembershipLookup() const;
 	bool should_build_prefix_range_filter = false;
 	enum class ProbeFilterType { NONE, BF, PRF };
 	ProbeFilterType probe_filter_type = ProbeFilterType::NONE;
