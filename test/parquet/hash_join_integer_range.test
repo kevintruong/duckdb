@@ -1,0 +1,41 @@
+# name: test/parquet/hash_join_integer_range.test
+# description: Preserve Parquet scan errors and strict casts with a dense integer join build
+# group: [parquet]
+
+require parquet
+
+statement ok
+SET threads=1;
+SET disabled_optimizers='join_order,build_side_probe_side';
+CREATE TABLE build_keys AS SELECT i::INTEGER k FROM range(32768) t(i);
+COPY (SELECT * FROM (VALUES (-1,'bad'), (0,' +042 '), (32767,'43'), (32768,'2147483648')) p(k,v))
+TO '{TEST_DIR}/dense_probe.parquet' (FORMAT parquet);
+
+query I
+SELECT count(*) FROM read_parquet('{TEST_DIR}/dense_probe.parquet') p
+JOIN build_keys b ON p.k=b.k WHERE CAST(p.v AS INTEGER)=42;
+----
+1
+
+statement ok
+INSERT INTO build_keys VALUES (32768);
+
+statement error
+SELECT count(*) FROM read_parquet('{TEST_DIR}/dense_probe.parquet') p
+JOIN build_keys b ON p.k=b.k WHERE CAST(p.v AS INTEGER)=42;
+----
+Conversion Error
+
+# A decoder error on an unmatched row is observable when the scan has no key filter.
+statement ok
+COPY (SELECT * FROM (VALUES (1, '42'::BLOB), (2, '43'::BLOB), (40000, from_hex('FF'))) p(k,v))
+TO '{TEST_DIR}/dense_probe_invalid.parquet' (FORMAT parquet, DICTIONARY_SIZE_LIMIT 0);
+
+statement ok
+SET disabled_optimizers='join_order,build_side_probe_side,join_filter_pushdown,statistics_propagation';
+
+statement error
+SELECT count(*) FROM read_parquet('{TEST_DIR}/dense_probe_invalid.parquet', binary_as_string=true) p
+JOIN build_keys b ON p.k=b.k WHERE CAST(p.v AS INTEGER)=42;
+----
+is not valid UTF8

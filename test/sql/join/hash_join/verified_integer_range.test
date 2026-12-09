@@ -1,0 +1,93 @@
+# name: test/sql/join/hash_join/verified_integer_range.test
+# description: Verify exact integer range lookup and preserve inner join multiplicity
+# group: [hash_join]
+
+require skip_reload
+
+statement ok
+SET threads=1;
+SET disabled_optimizers='join_order,build_side_probe_side';
+SET VARIABLE check_range = NOT current_setting('debug_force_external') AND NOT current_setting('debug_disable_optimizer');
+
+statement ok
+CREATE TABLE keys AS SELECT i::INTEGER k FROM range(1000000) t(i);
+CREATE TABLE probe(k INTEGER, v VARCHAR);
+INSERT INTO probe VALUES (-1, 'bad'), (0, '42'), (0, '+042'), (8, NULL),
+    (999999, '42'), (1000000, 'bad'), (NULL, 'bad');
+
+statement ok
+CALL enable_logging('PhysicalOperator');
+
+query I
+SELECT count(*) FROM probe p JOIN keys b ON p.k=b.k WHERE CAST(p.v AS INTEGER)=42;
+----
+3
+
+statement ok
+CALL disable_logging();
+
+# A NULL build key cannot match an ordinary equality. Adding an invalid value on a matching key must still raise.
+statement ok
+INSERT INTO keys VALUES (NULL);
+
+query I
+SELECT count(*) FROM probe p JOIN keys b ON p.k=b.k WHERE CAST(p.v AS INTEGER)=42;
+----
+3
+
+statement ok
+INSERT INTO probe VALUES (999999, 'bad');
+
+statement error
+SELECT count(*) FROM probe p JOIN keys b ON p.k=b.k WHERE CAST(p.v AS INTEGER)=42;
+----
+Conversion Error
+
+# The last chunk has one missing key and one duplicate. Its min, max and count match a dense build.
+statement ok
+CREATE TABLE late AS
+SELECT (CASE i WHEN 9997 THEN 9998 ELSE i END)::INTEGER k FROM range(10000) t(i);
+
+query II
+SELECT p.k, count(*) FROM (VALUES (0), (9997), (9998), (9999), (10000), (NULL)) p(k)
+JOIN late b ON p.k=b.k GROUP BY p.k ORDER BY p.k;
+----
+0	1
+9998	2
+9999	1
+
+# Probe inside and outside contiguous ranges at each signed INTEGER boundary.
+statement ok
+CREATE TABLE edges(k INTEGER);
+INSERT INTO edges VALUES ('-2147483648'), ('-2147483647'), (2147483646), (2147483647), (NULL);
+
+query II
+SELECT b.k, count(*) FROM edges p JOIN
+(SELECT k FROM edges WHERE k < 0) b ON p.k=b.k GROUP BY b.k ORDER BY b.k;
+----
+-2147483648	1
+-2147483647	1
+
+query II
+SELECT b.k, count(*) FROM edges p JOIN
+(SELECT k FROM edges WHERE k > 0) b ON p.k=b.k GROUP BY b.k ORDER BY b.k;
+----
+2147483646	1
+2147483647	1
+
+# Local build ranges may merge in a different order; a duplicate in a later row group must still join twice.
+statement ok
+SET threads=4;
+INSERT INTO keys VALUES (999999);
+
+query II
+SELECT count(*), sum(p.k) FROM probe p JOIN keys b ON p.k=b.k;
+----
+7	4000004
+
+query I
+SELECT NOT getvariable('check_range') OR count(*)>0
+FROM duckdb_logs_parsed('PhysicalOperator')
+WHERE class='PhysicalHashJoin' AND event='Lookup' AND info['backend']='range';
+----
+true
