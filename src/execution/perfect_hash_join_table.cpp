@@ -8,6 +8,48 @@
 
 namespace duckdb {
 
+void IntegerJoinRange::Update(const Vector &keys) {
+	D_ASSERT(possible);
+	int64_t first = 0;
+	int64_t next = 0;
+	for (auto entry : keys.ValidValues<int32_t>()) {
+		const int64_t key = entry.GetValue();
+		if (first == next) {
+			first = key;
+		} else if (key != next) {
+			possible = false;
+			return;
+		}
+		next = key + 1;
+	}
+	if (first == next) {
+		return;
+	}
+	if (end != first) {
+		if (begin != end) {
+			// A parallel scan can give a worker disjoint row groups. Bound its bookkeeping on fragmented inputs.
+			static constexpr idx_t MAX_COMPLETED_RUNS = 64;
+			if (completed_runs.size() >= MAX_COMPLETED_RUNS) {
+				possible = false;
+				return;
+			}
+			completed_runs.emplace_back(begin, end);
+		}
+		begin = first;
+	}
+	end = next;
+}
+
+idx_t IntegerJoinRange::Select(const Vector &keys, SelectionVector &sel) const {
+	idx_t count = 0;
+	for (auto entry : keys.ValidValues<int32_t>()) {
+		const int64_t key = entry.GetValue();
+		sel.set_index(count, entry.GetIndex());
+		count += key >= begin && key < end;
+	}
+	return count;
+}
+
 PerfectHashJoinTable::~PerfectHashJoinTable() {
 }
 
@@ -61,6 +103,17 @@ public:
 		if (range_too_large) {
 			return;
 		}
+		if (integer_range.possible) {
+			integer_range.Update(keys);
+			if (integer_range.possible) {
+				if (integer_range.begin != integer_range.end) {
+					WidenBounds(static_cast<T>(integer_range.begin), static_cast<T>(integer_range.end - 1));
+					CheckRange();
+				}
+				return;
+			}
+			// The chunk that broke the run still contributes all of its keys to direct lookup.
+		}
 		auto values = keys.Values<T>();
 		const auto count =
 		    keys.GetVectorType() == VectorType::CONSTANT_VECTOR ? MinValue<idx_t>(keys.size(), 1) : keys.size();
@@ -113,6 +166,11 @@ public:
 			return false;
 		}
 		domain_size = has_bounds ? KeyDistance(max, min).lower + 1 : 0;
+		if (integer_range.possible && domain_size == build_count &&
+		    integer_range.end - integer_range.begin == NumericCast<int64_t>(build_count)) {
+			return true;
+		}
+		integer_range.possible = false;
 		const auto bytes = size / (track_matches ? 2 : 1);
 		entries = allocator.AllocateHuge(bytes);
 		if (track_matches) {

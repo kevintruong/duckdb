@@ -18,6 +18,17 @@ namespace duckdb {
 
 class TupleDataLayout;
 
+//! Verified runs of non-NULL INTEGER keys, represented as half-open intervals.
+struct IntegerJoinRange {
+	bool possible = false;
+	int64_t begin = 0;
+	int64_t end = 0;
+
+	vector<pair<int64_t, int64_t>> completed_runs;
+	void Update(const Vector &keys);
+	idx_t Select(const Vector &keys, SelectionVector &sel) const;
+};
+
 //! Direct integer lookup for JoinHashTable.
 class PerfectHashJoinTable {
 public:
@@ -48,6 +59,8 @@ public:
 	//! Select retained rows by their equality group's match state.
 	virtual idx_t SelectMatches(array_ptr<const data_ptr_t> rows, const TupleDataLayout &layout, idx_t &offset,
 	                            array_ptr<data_ptr_t> result, bool matched) const = 0;
+
+	IntegerJoinRange integer_range;
 
 	void InitializeEntries(idx_t from, idx_t to);
 	void ConvertToDictionary(idx_t pointer_offset);
