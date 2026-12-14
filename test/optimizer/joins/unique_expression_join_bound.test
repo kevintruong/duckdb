@@ -1,0 +1,62 @@
+# name: test/optimizer/joins/unique_expression_join_bound.test
+# description: A unique lookup key bounds a join with a two-relation expression even without input statistics
+# group: [joins]
+
+statement ok
+SET explain_output='optimized_only';
+
+statement ok
+COPY (SELECT range AS pos FROM range(6000)) TO '{TEST_DIR}/positions.csv';
+
+statement ok
+CREATE VIEW positions AS FROM read_csv('{TEST_DIR}/positions.csv');
+
+# Each pair has at most one lookup match. The estimated CSV row count is approximate,
+# so check the order of magnitude rather than a particular file size.
+foreach lhs,rhs a.pos,c.d c.d,a.pos
+
+query II
+EXPLAIN (FORMAT JSON)
+SELECT count(*) FROM positions a CROSS JOIN range(20) c(d)
+JOIN range(6000) b(pos) ON b.pos = {lhs} + {rhs};
+----
+logical_opt	<REGEX>:.*"Join Type":\s*"INNER"[^}]*"Estimated Cardinality":\s*"1[0-9]{5}".*
+
+query I
+SELECT count(*) FROM positions a CROSS JOIN range(20) c(d)
+JOIN range(6000) b(pos) ON b.pos = {lhs} + {rhs};
+----
+119810
+
+endloop
+
+# The lookup key may be on the right of the equality. Repeated addends are allowed.
+query II
+EXPLAIN (FORMAT JSON)
+SELECT count(*) FROM (SELECT range % 20 AS pos FROM range(6000)) a CROSS JOIN range(20) c(d)
+JOIN range(6000) b(pos) ON c.d + a.pos = b.pos;
+----
+logical_opt	<REGEX>:.*"Join Type":\s*"INNER"[^}]*"Estimated Cardinality":\s*"120000".*
+
+query I
+SELECT count(*) FROM (SELECT range % 20 AS pos FROM range(6000)) a CROSS JOIN range(20) c(d)
+JOIN range(6000) b(pos) ON c.d + a.pos = b.pos;
+----
+120000
+
+# Uniqueness of (pos, id) does not imply uniqueness of pos.
+statement ok
+CREATE VIEW repeated AS SELECT range % 20 AS pos, range AS id FROM range(6000) GROUP BY ALL;
+
+query II
+EXPLAIN (FORMAT JSON)
+SELECT count(*) FROM positions a CROSS JOIN range(20) c(d)
+JOIN repeated b ON b.pos = a.pos + c.d;
+----
+logical_opt	<REGEX>:.*"Join Type":\s*"INNER"[^}]*"Estimated Cardinality":\s*"[0-9]{7,}".*
+
+query I
+SELECT count(*) FROM positions a CROSS JOIN range(20) c(d)
+JOIN repeated b ON b.pos = a.pos + c.d;
+----
+63000

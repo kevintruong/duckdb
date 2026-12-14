@@ -814,11 +814,43 @@ CardinalityValue CardinalityEstimation::EqualityEstimates::GetFallbackCorrection
 	return correction;
 }
 
+// A deterministic expression over two inputs can match at most one row of a third
+// input on a unique key. Only the lookup column needs to be a direct equality
+// binding: a statistics binding for part of an expression is not a key.
+static CardinalityValue GetExpressionLookupDomain(const JoinPredicate &predicate, const vector<RelationStats> &leaves) {
+	if (predicate.GetComparisonType() != ExpressionType::COMPARE_EQUAL || predicate.IsVolatile() ||
+	    predicate.GetSet().count != 3 || !predicate.HasDisjointJoinEndpoints()) {
+		return 1;
+	}
+	const bool lookup_left = predicate.GetLeftSet().count == 1;
+	auto &lookup = lookup_left ? predicate.GetLeftSet() : predicate.GetRightSet();
+	auto &expression = lookup_left ? predicate.GetRightSet() : predicate.GetLeftSet();
+	auto &binding = predicate.GetEqualityBinding(lookup_left);
+	if (lookup.count != 1 || expression.count != 2 || !binding.table_index.IsValid() ||
+	    binding.table_index.index != lookup.relations[0].index) {
+		return 1;
+	}
+	// Do not turn a filter's estimated survival rate into a bound on the input pairs.
+	for (idx_t i = 0; i < expression.count; i++) {
+		if (leaves.at(expression.relations[i].index).row_retention < 1) {
+			return 1;
+		}
+	}
+	auto &stats = leaves.at(binding.table_index.index);
+	for (auto &key : stats.unique_keys) {
+		if (key.size() == 1 && key[0] == binding.column_index.GetIndex()) {
+			return stats.cardinality;
+		}
+	}
+	return 1;
+}
+
 CardinalityValue CardinalityEstimation::GetSelectivity(JoinRelationSet &set) {
 	vector<EqualitySelectivityInput> equality_terms;
 	vector<reference<JoinRelationSet>> pairs;
 	reference_set_t<JoinRelationSet> seen_pairs;
 	CardinalityValue selectivity(1);
+	CardinalityValue lookup_domain(1);
 	auto process_edge = [&](FilterInfoWithTotalDomains &edge) {
 		auto &filter = edge.GetFilter();
 		if (edge.GetPredicate().GetJoinType() != JoinType::INNER || filter.left_set == filter.right_set ||
@@ -828,6 +860,7 @@ CardinalityValue CardinalityEstimation::GetSelectivity(JoinRelationSet &set) {
 		auto pair = GetEqualityJoinPair(edge, set_manager);
 		if (!pair) {
 			selectivity = CalculateInnerJoinSelectivity(selectivity, edge);
+			lookup_domain = MaxValue(lookup_domain, GetExpressionLookupDomain(edge.GetPredicate(), leaves));
 			return;
 		}
 		equality_terms.push_back({*pair, edge.GetPredicate(), edge.left_domain, edge.right_domain});
@@ -855,7 +888,12 @@ CardinalityValue CardinalityEstimation::GetSelectivity(JoinRelationSet &set) {
 		}
 		selectivity *= estimates.GetSelectivity(pair, factor);
 	}
-	return selectivity * estimates.GetFallbackCorrection();
+	selectivity *= estimates.GetFallbackCorrection();
+	// Apply the tightest bound once, even if several predicates use the same key.
+	if (lookup_domain > 1) {
+		selectivity = MinValue(selectivity, CardinalityValue(1) / lookup_domain);
+	}
+	return selectivity;
 }
 
 CardinalityValue CardinalityEstimation::GetInnerSelectivity(JoinRelationSet &set) {
