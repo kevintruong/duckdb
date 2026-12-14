@@ -65,3 +65,161 @@ TEST_CASE("ClientContext::RegisterFunction merges with the function under the wh
 	REQUIRE(CHECK_COLUMN(result, 0, {1}));
 	REQUIRE(CHECK_COLUMN(result, 1, {1}));
 }
+
+TEST_CASE("Lambda binding follows registered scalar function signatures", "[api]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	REQUIRE_NO_FAIL(con.Query("SELECT list_transform([4], lambda x: x + 1)"));
+	auto &system_catalog = Catalog::GetSystemCatalog(*db.instance);
+	auto data = CatalogTransaction::GetSystemTransaction(*db.instance);
+	CreateSchemaInfo schema;
+	schema.SetQualifiedName(QualifiedName(Identifier("system"), Identifier("lambda_probe"), Identifier()));
+	schema.internal = true;
+	system_catalog.CreateSchema(data, schema);
+
+	auto copy_function = [&](const Identifier &source) {
+		INFO(source.GetIdentifierName());
+		con.BeginTransaction();
+		auto entry = Catalog::GetEntry<ScalarFunctionCatalogEntry>(*con.context, source, OnEntryNotFound::RETURN_NULL);
+		REQUIRE(entry);
+		auto function = *entry->functions.functions.front();
+		con.Rollback();
+		return function;
+	};
+	auto register_function = [&](ScalarFunction function, const QualifiedName &target) {
+		function.name = target.Name();
+		CreateScalarFunctionInfo info(std::move(function));
+		info.SetQualifiedName(target);
+		REQUIRE_NOTHROW(con.context->RegisterFunction(info));
+	};
+	auto invoke = copy_function(Identifier("invoke"));
+	invoke.GetSignature().GetParameter(1).SetDefaultValue(Value::INTEGER(4));
+	register_function(std::move(invoke),
+	                  QualifiedName(Identifier("system"), Identifier::DefaultSchema(), Identifier("signature_invoke")));
+	register_function(copy_function(Identifier("list_transform")),
+	                  QualifiedName(Identifier("system"), Identifier("lambda_probe"), Identifier("invoke")));
+
+	for (const auto &sql : {"SELECT signature_invoke(lambda x: x + 1, 4)", "SELECT signature_invoke(lambda x: x + 1)",
+	                        "SELECT signature_invoke(arg1 := 4, \"lambda\" := lambda x: x + 1)",
+	                        "SELECT system.lambda_probe.invoke([4], lambda x: x + 1)[1]",
+	                        "SELECT system.lambda_probe.invoke(\"lambda\" := lambda x: x + 1, list := [4])[1]"}) {
+		INFO(sql);
+		auto result = con.Query(sql);
+		REQUIRE_NO_FAIL(*result);
+		REQUIRE(CHECK_COLUMN(result, 0, {5}));
+	}
+
+	const QualifiedName mixed_lambda(Identifier("system"), Identifier::DefaultSchema(), Identifier("mixed_lambda"));
+	register_function(copy_function(Identifier("list_transform")), mixed_lambda);
+	register_function(ScalarFunction("mixed_lambda", {LogicalType::INTEGER, LogicalType::INTEGER}, LogicalType::INTEGER,
+	                                 ReturnInteger),
+	                  mixed_lambda);
+	auto ordinary_result = con.Query("SELECT mixed_lambda(1, 2)");
+	REQUIRE_NO_FAIL(*ordinary_result);
+	REQUIRE(CHECK_COLUMN(ordinary_result, 0, {1}));
+	auto lambda_result = con.Query("SELECT mixed_lambda([4], lambda x: x + 1)[1]");
+	REQUIRE_NO_FAIL(*lambda_result);
+	REQUIRE(CHECK_COLUMN(lambda_result, 0, {5}));
+
+	REQUIRE_NO_FAIL(con.Query("SET lambda_syntax = 'ENABLE_SINGLE_ARROW'"));
+	if (db.ExtensionIsLoaded("json")) {
+		const QualifiedName json_or_lambda(Identifier("system"), Identifier::DefaultSchema(),
+		                                   Identifier("json_or_lambda"));
+		register_function(
+		    ScalarFunction("json_or_lambda", {LogicalType::ANY, LogicalType::ANY}, LogicalType::INTEGER, ReturnInteger),
+		    json_or_lambda);
+		register_function(copy_function(Identifier("list_transform")), json_or_lambda);
+		auto shadowed =
+		    con.Query("SELECT json_or_lambda([4], x -> 'a')::VARCHAR FROM (VALUES ('{\"a\":9}'::JSON)) t(x)");
+		REQUIRE_NO_FAIL(*shadowed);
+		REQUIRE(CHECK_COLUMN(shadowed, 0, {"[a]"}));
+
+		auto correlated = con.Query("SELECT (SELECT max(json_or_lambda([4], x -> 'a')))::VARCHAR "
+		                            "FROM (VALUES ('{\"a\":9}'::JSON), ('{\"a\":8}'::JSON)) t(x)");
+		REQUIRE_NO_FAIL(*correlated);
+		REQUIRE(correlated->RowCount() == 2);
+		REQUIRE(CHECK_COLUMN(correlated, 0, {"[a]", "[a]"}));
+
+		for (const auto &args : {"[4], t.x -> 'a'", "1, x -> 'a'", "1 + 1, x -> 'a'"}) {
+			INFO(args);
+			auto json = con.Query(StringUtil::Format("SELECT (SELECT max(json_or_lambda(%s))) "
+			                                         "FROM (VALUES ('{\"a\":9}'::JSON), ('{\"a\":8}'::JSON)) t(x)",
+			                                         args));
+			REQUIRE_NO_FAIL(*json);
+			REQUIRE(json->RowCount() == 1);
+			REQUIRE(CHECK_COLUMN(json, 0, {1}));
+		}
+
+		auto path = TestCreatePath("mixed_lambda.db");
+		TestDeleteFile(path);
+		REQUIRE_NO_FAIL(con.Query("ATTACH '" + path + "' AS saved (STORAGE_VERSION 'v1.5.0')"));
+		REQUIRE_NO_FAIL(con.Query("CREATE VIEW saved.v AS SELECT json_or_lambda([4], x -> 'a') AS r "
+		                          "FROM (VALUES ('{\"a\":9}'::JSON)) t(x)"));
+		REQUIRE_NO_FAIL(con.Query("DETACH saved"));
+		REQUIRE_NO_FAIL(con.Query("ATTACH '" + path + "' AS saved"));
+		auto reopened = con.Query("SELECT r::VARCHAR FROM saved.v");
+		REQUIRE_NO_FAIL(*reopened);
+		REQUIRE(CHECK_COLUMN(reopened, 0, {"[a]"}));
+		REQUIRE_NO_FAIL(con.Query("DETACH saved"));
+		TestDeleteFile(path);
+
+		for (const auto &sql : {"SELECT json_or_lambda(1, j -> 'x') FROM (VALUES ('{\"x\":1}'::JSON)) t(j)",
+		                        "SELECT 1 FROM (VALUES ('{\"x\":1}'::JSON)) t(j) WHERE json_or_lambda(1, j -> 'x') = 1",
+		                        "SELECT json_or_lambda([4], t.j -> 'x') FROM (VALUES ('{\"x\":1}'::JSON)) t(j)"}) {
+			INFO(sql);
+			auto result = con.Query(sql);
+			REQUIRE_NO_FAIL(*result);
+			REQUIRE(CHECK_COLUMN(result, 0, {1}));
+		}
+	}
+	const QualifiedName ordinary_first(Identifier("system"), Identifier::DefaultSchema(), Identifier("ordinary_first"));
+	register_function(ScalarFunction("ordinary_first", {LogicalType::INTEGER, LogicalType::INTEGER},
+	                                 LogicalType::INTEGER, ReturnInteger),
+	                  ordinary_first);
+	register_function(copy_function(Identifier("list_transform")), ordinary_first);
+	for (const auto &sql : {"SELECT ordinary_first([4], x -> x + 1)[1]", "SELECT mixed_lambda([4], x -> x + 1)[1]"}) {
+		INFO(sql);
+		auto result = con.Query(sql);
+		REQUIRE_NO_FAIL(*result);
+		REQUIRE(CHECK_COLUMN(result, 0, {5}));
+	}
+
+	for (const auto &name : {"unary_first", "unary_last"}) {
+		const QualifiedName target(Identifier("system"), Identifier::DefaultSchema(), Identifier(name));
+		ScalarFunction unary(name, {LogicalType::ANY}, LogicalType::INTEGER, ReturnInteger);
+		auto transform = copy_function(Identifier("list_transform"));
+		if (string(name) == "unary_first") {
+			std::swap(unary, transform);
+		}
+		register_function(std::move(transform), target);
+		register_function(std::move(unary), target);
+		auto result = con.Query(StringUtil::Format("SELECT %s(lambda x: x)", name));
+		REQUIRE_FAIL(result);
+		CHECK(result->GetErrorType() == ExceptionType::BINDER);
+		INFO(result->GetError());
+		CHECK(StringUtil::Contains(result->GetError(), "No function matches"));
+	}
+
+	auto default_lambda = copy_function(Identifier("list_transform"));
+	default_lambda.GetSignature().GetParameter(1).SetDefaultValue(Value());
+	register_function(std::move(default_lambda),
+	                  QualifiedName(Identifier("system"), Identifier::DefaultSchema(), Identifier("default_lambda")));
+	auto default_result = con.Query("SELECT default_lambda([4], lambda x: x + 1)");
+	REQUIRE_FAIL(default_result);
+	REQUIRE(default_result->GetErrorType() == ExceptionType::BINDER);
+	REQUIRE(StringUtil::Contains(default_result->GetError(), "must have one required lambda parameter"));
+
+	const QualifiedName conflicting_lambda(Identifier("system"), Identifier::DefaultSchema(),
+	                                       Identifier("conflicting_lambda"));
+	auto first = copy_function(Identifier("invoke"));
+	auto second = first;
+	auto &signature = second.GetSignature();
+	std::swap(signature.GetParameter(0), signature.GetParameter(1));
+	register_function(std::move(first), conflicting_lambda);
+	register_function(std::move(second), conflicting_lambda);
+	auto conflict_result = con.Query("SELECT conflicting_lambda(lambda x: x + 1, 4)");
+	REQUIRE_FAIL(conflict_result);
+	REQUIRE(conflict_result->GetErrorType() == ExceptionType::BINDER);
+	REQUIRE(
+	    StringUtil::Contains(conflict_result->GetError(), "Matching scalar overloads disagree on the lambda binding"));
+}
