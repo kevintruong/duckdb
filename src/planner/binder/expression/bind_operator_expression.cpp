@@ -2,6 +2,7 @@
 #include "duckdb/parser/expression/operator_expression.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/expression_binder/resolve_common_type.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
@@ -28,32 +29,11 @@ LogicalType ExpressionBinder::ResolveCoalesceType(OperatorExpression &op, vector
 	if (children.empty()) {
 		throw InternalException("IN requires at least a single child node");
 	}
-	// get the maximum type from the children
-	LogicalType max_type = ExpressionBinder::GetExpressionReturnType(*children[0]);
-	bool is_in_operator = (op.GetExpressionType() == ExpressionType::COMPARE_IN ||
-	                       op.GetExpressionType() == ExpressionType::COMPARE_NOT_IN);
-	const auto decimal_width_limit = binder.GetDecimalWidthLimit();
-	for (idx_t i = 1; i < children.size(); i++) {
-		auto child_return = ExpressionBinder::GetExpressionReturnType(*children[i]);
-		if (is_in_operator) {
-			// If it's IN/NOT_IN operator, adjust DECIMAL and VARCHAR returned type.
-			if (!BoundComparisonExpression::TryBindComparison(context, max_type, child_return, max_type,
-			                                                  op.GetExpressionType(), decimal_width_limit)) {
-				throw BinderException(op,
-				                      "Cannot mix values of type %s and %s in %s clause - an explicit cast is required",
-				                      max_type.ToString(), child_return.ToString(),
-				                      op.GetExpressionType() == ExpressionType::COMPARE_IN ? "IN" : "NOT IN");
-			}
-		} else {
-			// If it's COALESCE operator, don't do extra adjustment.
-			if (!LogicalType::TryGetMaxLogicalType(context, max_type, child_return, max_type, decimal_width_limit)) {
-				throw BinderException(
-				    op, "Cannot mix values of type %s and %s in COALESCE operator - an explicit cast is required",
-				    max_type.ToString(), child_return.ToString());
-			}
-		}
-	}
-
+	auto max_type = ResolveCommonType(
+	    op, children.size(), [&](idx_t i) -> auto & { return children[i]; },
+	    [&](idx_t i) -> auto & { return op.GetChildren()[i]; });
+	const bool is_in_operator = op.GetExpressionType() == ExpressionType::COMPARE_IN ||
+	                            op.GetExpressionType() == ExpressionType::COMPARE_NOT_IN;
 	// cast all children to the same type
 	for (auto &child : children) {
 		child = BoundCastExpression::AddCastToType(context, std::move(child), max_type);
@@ -163,6 +143,10 @@ BindResult ExpressionBinder::BindGroupingInEnclosingScope(OperatorExpression &op
 BindResult ExpressionBinder::BindExpression(OperatorExpression &op, idx_t depth) {
 	auto operator_type = op.GetExpressionType();
 	if (operator_type == ExpressionType::GROUPING_FUNCTION) {
+		if (binding_for_table_names) {
+			// Only the SELECT binder should register the grouping set.
+			return BindUnsupportedExpression(op, depth, {});
+		}
 		// GROUPING reports on the groups of a query, so it belongs to the innermost level that groups
 		// by all of its arguments
 		if (!binder.GetEnclosingScopes().empty()) {
