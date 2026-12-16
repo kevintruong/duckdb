@@ -107,6 +107,32 @@ void DistinctStatistics::Merge(const DistinctStatistics &other) {
 	total_count += other.total_count;
 }
 
+bool DistinctStatistics::WouldChangeSketch(const DistinctStatistics &other) const {
+	for (idx_t i = 0; i < HyperLogLog::M; i++) {
+		if (other.log->GetRegister(i) > log->GetRegister(i)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void DistinctStatistics::MergeUpdate(const DistinctStatistics &update, idx_t replaced_rows) {
+	const auto rows = total_count.load();
+	const auto updated = update.total_count.load();
+	if (!rows || !updated || !replaced_rows || !WouldChangeSketch(update)) {
+		return;
+	}
+	log->Merge(*update.log);
+
+	// Blend the sampling rates of untouched rows and replacements. A row can be updated more than once.
+	const auto replaced = MinValue(rows, replaced_rows);
+	const auto old_rate = static_cast<double>(sample_count.load()) / static_cast<double>(rows);
+	const auto new_rate = static_cast<double>(update.sample_count.load()) / static_cast<double>(updated);
+	const auto samples =
+	    std::round(old_rate * static_cast<double>(rows - replaced) + new_rate * static_cast<double>(replaced));
+	sample_count = MinValue(rows, MaxValue<idx_t>(1, LossyNumericCast<idx_t>(samples)));
+}
+
 void DistinctStatistics::UpdateSample(const Vector &new_data, idx_t count, Vector &hashes) {
 	total_count += count;
 	const auto original_count = count;

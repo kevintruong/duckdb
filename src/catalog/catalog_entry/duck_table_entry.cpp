@@ -248,31 +248,54 @@ const ColumnList &DuckTableEntry::GetColumns() const {
 	return columns;
 }
 
-unique_ptr<BaseStatistics> DuckTableEntry::GetStatistics(ClientContext &context, const StorageIndex &column_id) {
+unique_ptr<BaseStatistics>
+DuckTableEntry::GetStatistics(ClientContext &context, const StorageIndex &column_id,
+                              optional_ptr<unique_ptr<DistinctStatistics>> distinct_statistics) {
 	if (context.transaction.HasActiveTransaction() && context.transaction.ActiveTransaction().IsShared()) {
 		// connections sharing the transaction can write values outside of the statistics before the query reads them
 		return nullptr;
 	}
-	// Get the committed statistics
-	auto stats = storage->GetStatistics(context, column_id);
-	if (!stats) {
-		return nullptr;
-	}
-	// Merge the transaction-local statistics in so the result describes the transaction-visible data.
 	auto &local_storage = LocalStorage::Get(context, ParentCatalog());
 	auto local_table_storage = local_storage.GetStorage(*storage);
 	if (!local_table_storage) {
+		return storage->GetStatistics(context, column_id, distinct_statistics);
+	}
+
+	// Merge copies of both sketches even when the caller only needs the count.
+	unique_ptr<DistinctStatistics> committed_distinct, local_distinct;
+	auto &sketch = distinct_statistics ? *distinct_statistics : committed_distinct;
+	auto stats = storage->GetStatistics(context, column_id, sketch);
+	if (!stats) {
+		return nullptr;
+	}
+	auto local_stats = local_table_storage->GetCollection().CopyStats(column_id, local_distinct);
+	if (!local_stats) {
+		sketch.reset();
 		return stats;
 	}
-	auto local_stats = local_table_storage->GetCollection().CopyStats(column_id);
-	if (!local_stats) {
-		return stats;
+	if (local_stats->CanHaveNoNull()) {
+		if (!stats->CanHaveNoNull()) {
+			sketch = std::move(local_distinct);
+		} else if (sketch && local_distinct) {
+			sketch->Merge(*local_distinct);
+		} else {
+			sketch.reset();
+		}
 	}
 	stats->Merge(*local_stats);
+	if (sketch) {
+		stats->SetDistinctCount(sketch->GetCount());
+	}
 	return stats;
 }
 
 unique_ptr<BaseStatistics> DuckTableEntry::GetStatistics(ClientContext &context, column_t column_id) {
+	return GetStatistics(context, column_id, nullptr);
+}
+
+unique_ptr<BaseStatistics>
+DuckTableEntry::GetStatistics(ClientContext &context, column_t column_id,
+                              optional_ptr<unique_ptr<DistinctStatistics>> distinct_statistics) {
 	if (IsVirtualColumn(column_id)) {
 		// no stats for virtual columns (yet?)
 		return nullptr;
@@ -282,7 +305,7 @@ unique_ptr<BaseStatistics> DuckTableEntry::GetStatistics(ClientContext &context,
 		return nullptr;
 	}
 	auto storage_index = GetStorageIndex(ColumnIndex(column_id));
-	return GetStatistics(context, storage_index);
+	return GetStatistics(context, storage_index, distinct_statistics);
 }
 
 unique_ptr<BlockingSample> DuckTableEntry::GetSample() {

@@ -18,6 +18,8 @@
 namespace duckdb {
 class CommitDropState;
 class DuckTableEntry;
+struct DistinctUpdateState;
+struct UpdateInfo;
 class RowGroupCollection;
 class RowVersionManager;
 class DuckTransactionManager;
@@ -103,6 +105,9 @@ public:
 	void PushAppend(DuckTableEntry &table_entry, idx_t row_start, idx_t row_count);
 	UndoBufferReference CreateUpdateInfo(DuckTableEntry &table_entry, idx_t type_size, idx_t capacity,
 	                                     idx_t value_capacity, idx_t row_group_start);
+	void CountDistinctReplacements(const UpdateInfo &info);
+	void StageDistinctUpdate(const shared_ptr<RowGroupCollection> &collection, idx_t column_index, const Vector &values,
+	                         idx_t count);
 
 	DuckTransactionManager &GetTransactionManager();
 	bool IsDuckTransaction() const override {
@@ -128,6 +133,9 @@ private:
 	UndoBuffer undo_buffer;
 	//! The set of uncommitted appends for the transaction
 	unique_ptr<LocalStorage> storage;
+	//! Hash sketches of new values from in-place updates, applied only when the transaction commits
+	mutex distinct_update_lock;
+	unique_ptr<DistinctUpdateState> distinct_updates;
 	//! Guards checkpoint_lock and vacuum_lock (statements of the transaction can run concurrently)
 	mutex lock_keys_lock;
 	//! Lock that prevents checkpoints from starting
