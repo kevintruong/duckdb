@@ -17,6 +17,7 @@ CREATE VIEW descending_positions AS SELECT generate_series AS pos, row_number() 
 statement ok
 CREATE VIEW repeated_positions AS SELECT range % 20 AS pos, row_number() OVER () AS rn FROM range(6000);
 
+# Test addend evidence without the unique lookup bound for ordinary equality.
 foreach lhs,rhs a.pos,c.d c.d,a.pos
 
 foreach input window_positions materialized_positions descending_positions
@@ -26,7 +27,7 @@ EXPLAIN (FORMAT JSON)
 SELECT count(*)
 FROM range(20) c(d)
 CROSS JOIN {input} a(pos)
-JOIN range(6000) b(pos) ON b.pos = {lhs} + {rhs};
+JOIN range(6000) b(pos) ON b.pos IS NOT DISTINCT FROM {lhs} + {rhs};
 ----
 logical_opt	<REGEX>:.*"Join Type":\s*"INNER"[^}]*"Estimated Cardinality":\s*"600000".*
 
@@ -34,7 +35,7 @@ query I
 SELECT count(*)
 FROM range(20) c(d)
 CROSS JOIN {input} a(pos)
-JOIN range(6000) b(pos) ON b.pos = {lhs} + {rhs};
+JOIN range(6000) b(pos) ON b.pos IS NOT DISTINCT FROM {lhs} + {rhs};
 ----
 119810
 
@@ -46,7 +47,7 @@ EXPLAIN (FORMAT JSON)
 SELECT count(*)
 FROM range(20) c(d)
 CROSS JOIN repeated_positions a
-JOIN range(6000) b(pos) ON b.pos = {lhs} + {rhs};
+JOIN range(6000) b(pos) ON b.pos IS NOT DISTINCT FROM {lhs} + {rhs};
 ----
 logical_opt	<REGEX>:.*"Join Type":\s*"INNER"[^}]*"Estimated Cardinality":\s*"180000000".*
 
@@ -54,7 +55,7 @@ query I
 SELECT count(*)
 FROM range(20) c(d)
 CROSS JOIN repeated_positions a
-JOIN range(6000) b(pos) ON b.pos = {lhs} + {rhs};
+JOIN range(6000) b(pos) ON b.pos IS NOT DISTINCT FROM {lhs} + {rhs};
 ----
 120000
 

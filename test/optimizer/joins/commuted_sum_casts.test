@@ -5,6 +5,7 @@
 statement ok
 SET explain_output='optimized_only';
 
+# Keep the lookup key unproven so its uniqueness cannot mask addend selection.
 # INTEGER widens the column to BIGINT. HUGEINT widens the sum to HUGEINT.
 foreach type INTEGER HUGEINT
 
@@ -15,7 +16,7 @@ EXPLAIN (FORMAT JSON)
 SELECT count(*)
 FROM range(20) c(d)
 CROSS JOIN range(6000) a(pos)
-JOIN (SELECT range::{type} AS pos FROM range(6000)) b ON b.pos = {lhs} + {rhs};
+JOIN (SELECT (range % 6000)::{type} AS pos FROM range(6000)) b ON b.pos = {lhs} + {rhs};
 ----
 logical_opt	<REGEX>:.*"Join Type":\s*"INNER"[^}]*"Estimated Cardinality":\s*"600000".*
 
@@ -23,7 +24,7 @@ query I
 SELECT count(*)
 FROM range(20) c(d)
 CROSS JOIN range(6000) a(pos)
-JOIN (SELECT range::{type} AS pos FROM range(6000)) b ON b.pos = {lhs} + {rhs};
+JOIN (SELECT (range % 6000)::{type} AS pos FROM range(6000)) b ON b.pos = {lhs} + {rhs};
 ----
 119810
 

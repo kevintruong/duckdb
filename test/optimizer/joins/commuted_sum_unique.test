@@ -17,6 +17,7 @@ CREATE VIEW union_positions AS SELECT range FROM range(3000) UNION SELECT range 
 statement ok
 CREATE VIEW paired_positions AS SELECT range % 20 AS pos, range AS id FROM range(6000) GROUP BY ALL;
 
+# Test addend evidence without the unique lookup bound for ordinary equality.
 foreach lhs,rhs a.pos,c.d c.d,a.pos
 
 foreach input grouped_positions union_positions
@@ -26,7 +27,7 @@ EXPLAIN (FORMAT JSON)
 SELECT count(*)
 FROM range(20) c(d)
 CROSS JOIN {input} a(pos)
-JOIN range(6000) b(pos) ON b.pos = {lhs} + {rhs};
+JOIN range(6000) b(pos) ON b.pos IS NOT DISTINCT FROM {lhs} + {rhs};
 ----
 logical_opt	<REGEX>:.*"Join Type":\s*"INNER"[^}]*"Estimated Cardinality":\s*"600000".*
 
@@ -47,7 +48,7 @@ query I
 SELECT count(*)
 FROM range(20) c(d)
 CROSS JOIN {input} a(pos)
-JOIN range(6000) b(pos) ON b.pos = {lhs} + {rhs};
+JOIN range(6000) b(pos) ON b.pos IS NOT DISTINCT FROM {lhs} + {rhs};
 ----
 119810
 
@@ -59,7 +60,7 @@ EXPLAIN (FORMAT JSON)
 SELECT count(*)
 FROM range(20) c(d)
 CROSS JOIN paired_positions a
-JOIN range(6000) b(pos) ON b.pos = {lhs} + {rhs};
+JOIN range(6000) b(pos) ON b.pos IS NOT DISTINCT FROM {lhs} + {rhs};
 ----
 logical_opt	<REGEX>:.*"Join Type":\s*"INNER"[^}]*"Estimated Cardinality":\s*"180000000".*
 
@@ -67,7 +68,7 @@ query I
 SELECT count(*)
 FROM range(20) c(d)
 CROSS JOIN paired_positions a
-JOIN range(6000) b(pos) ON b.pos = {lhs} + {rhs};
+JOIN range(6000) b(pos) ON b.pos IS NOT DISTINCT FROM {lhs} + {rhs};
 ----
 120000
 
