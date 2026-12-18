@@ -1,5 +1,8 @@
 #include "duckdb/optimizer/disjunctive_join_rewriter.hpp"
 
+#include "duckdb/optimizer/limit_pushdown.hpp"
+#include "duckdb/optimizer/relation_statistics/relation_statistics_extractor.hpp"
+#include "duckdb/optimizer/relation_statistics/relation_statistics_helper.hpp"
 #include "duckdb/planner/column_binding_map.hpp"
 #include "duckdb/planner/logical_operator_repeatability.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
@@ -31,11 +34,15 @@ unique_ptr<LogicalOperator> DisjunctiveJoinRewriter::Optimize(unique_ptr<Logical
 }
 
 unique_ptr<LogicalOperator> DisjunctiveJoinRewriter::OptimizeInternal(unique_ptr<LogicalOperator> op,
-                                                                      BindingReplacementGraph &replacements) {
+                                                                      BindingReplacementGraph &replacements,
+                                                                      bool has_limit) {
+	// A pushed limit can stop the join early, but cannot cross a blocking operator.
+	const bool child_limit =
+	    op->type == LogicalOperatorType::LOGICAL_PROJECTION ? has_limit : LimitPushdown::CanOptimize(*op);
 	for (idx_t child_idx = 0; child_idx < op->children.size(); child_idx++) {
 		ColumnBindingRewrite::RewriteChild(
 		    op, child_idx, [&](unique_ptr<LogicalOperator> &child, BindingReplacementGraph &child_replacements) {
-			    child = OptimizeInternal(std::move(child), child_replacements);
+			    child = OptimizeInternal(std::move(child), child_replacements, child_limit);
 			    replacements.Merge(child_replacements);
 		    });
 	}
@@ -54,7 +61,7 @@ unique_ptr<LogicalOperator> DisjunctiveJoinRewriter::OptimizeInternal(unique_ptr
 	}
 
 	vector<Branch> branches;
-	if (!ShouldRewrite(join, left_tables, right_tables, branches)) {
+	if (!ShouldRewrite(join, left_tables, right_tables, branches, has_limit)) {
 		return op;
 	}
 
@@ -114,8 +121,8 @@ unique_ptr<LogicalOperator> DisjunctiveJoinRewriter::OptimizeInternal(unique_ptr
 }
 
 bool DisjunctiveJoinRewriter::ShouldRewrite(const LogicalOperator &join, const unordered_set<TableIndex> &left_tables,
-                                            const unordered_set<TableIndex> &right_tables,
-                                            vector<Branch> &out_branches) const {
+                                            const unordered_set<TableIndex> &right_tables, vector<Branch> &out_branches,
+                                            bool has_limit) const {
 	auto &any_join = join.Cast<LogicalAnyJoin>();
 	switch (any_join.join_type) {
 	case JoinType::INNER:
@@ -143,15 +150,59 @@ bool DisjunctiveJoinRewriter::ShouldRewrite(const LogicalOperator &join, const u
 		return false;
 	}
 
-	if (!FlattenOR(expr, left_tables, right_tables, out_branches)) {
+	bool has_in = false;
+	if (!FlattenOR(expr, left_tables, right_tables, out_branches, has_in) || out_branches.size() < 2) {
 		return false;
 	}
 
-	return out_branches.size() >= 2;
+	return !has_in || (!has_limit && ShouldExpandIn(join, out_branches));
+}
+
+bool DisjunctiveJoinRewriter::ShouldExpandIn(const LogicalOperator &join, const vector<Branch> &branches) const {
+	RelationStatsExtractor statistics(binder.context);
+	auto left = statistics.Extract(*join.children[0]);
+	auto right = statistics.Extract(*join.children[1]);
+	if (!left || !right) {
+		return true;
+	}
+
+	// Compare one pass over all pairs with building and probing each branch plus its candidate pairs.
+	auto left_rows = left->GetCardinalityForCost();
+	auto right_rows = right->GetCardinalityForCost();
+	auto pairs = left_rows * right_rows;
+	auto work = (left_rows + right_rows) * branches.size();
+	for (auto &branch : branches) {
+		if (branch.left_expr->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+		    branch.right_expr->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+			continue;
+		}
+		auto lhs = left->GetColumnStats(branch.left_expr->Cast<BoundColumnRefExpression>().Binding());
+		auto rhs = right->GetColumnStats(branch.right_expr->Cast<BoundColumnRefExpression>().Binding());
+		if (!lhs || !rhs) {
+			continue;
+		}
+		auto domain = RelationStatisticsHelper::SelectTotalDomain({lhs->total_domain, rhs->total_domain});
+		if (!domain || !domain->CanEstimateCoverage() || domain->distinct_count.IsZero()) {
+			continue;
+		}
+		// An approximate distinct count can exceed the entire integer range.
+		auto distinct = domain->distinct_count;
+		if (lhs->base_stats && rhs->base_stats) {
+			auto left_width = RelationStatisticsHelper::NumericStatsDistinctCount(*lhs->base_stats);
+			auto right_width = RelationStatisticsHelper::NumericStatsDistinctCount(*rhs->base_stats);
+			if (left_width.IsValid() && right_width.IsValid()) {
+				distinct =
+				    MinValue<CardinalityValue>(distinct, MaxValue(left_width.GetIndex(), right_width.GetIndex()));
+			}
+		}
+		work += pairs / distinct;
+	}
+	return work < pairs;
 }
 
 bool DisjunctiveJoinRewriter::FlattenOR(const Expression &expr, const unordered_set<TableIndex> &left_tables,
-                                        const unordered_set<TableIndex> &right_tables, vector<Branch> &out) const {
+                                        const unordered_set<TableIndex> &right_tables, vector<Branch> &out,
+                                        bool &has_in) const {
 	// Bound the quadratic exclusion expansion and the cost of optimizing the generated plan.
 	static constexpr idx_t MAX_BRANCH_COUNT = 16;
 	if (out.size() >= MAX_BRANCH_COUNT) {
@@ -161,7 +212,7 @@ bool DisjunctiveJoinRewriter::FlattenOR(const Expression &expr, const unordered_
 	if (expr.GetExpressionType() == ExpressionType::CONJUNCTION_OR) {
 		auto &conj = expr.Cast<BoundConjunctionExpression>();
 		for (const auto &child : conj.GetChildren()) {
-			if (!FlattenOR(*child, left_tables, right_tables, out)) {
+			if (!FlattenOR(*child, left_tables, right_tables, out, has_in)) {
 				return false;
 			}
 		}
@@ -169,6 +220,7 @@ bool DisjunctiveJoinRewriter::FlattenOR(const Expression &expr, const unordered_
 	}
 
 	if (expr.GetExpressionType() == ExpressionType::COMPARE_IN) {
+		has_in = true;
 		const auto &children = expr.Cast<BoundOperatorExpression>().GetChildren();
 		if (children.size() - 1 > MAX_BRANCH_COUNT - out.size()) {
 			return false;

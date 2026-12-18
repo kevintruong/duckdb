@@ -37,12 +37,15 @@ private:
 
 	TableIndex NewTableIndex();
 
-	unique_ptr<LogicalOperator> OptimizeInternal(unique_ptr<LogicalOperator> op, BindingReplacementGraph &replacements);
+	unique_ptr<LogicalOperator> OptimizeInternal(unique_ptr<LogicalOperator> op, BindingReplacementGraph &replacements,
+	                                             bool has_limit = false);
 
 	bool ShouldRewrite(const LogicalOperator &join, const unordered_set<TableIndex> &left_tables,
-	                   const unordered_set<TableIndex> &right_tables, vector<Branch> &out_branches) const;
+	                   const unordered_set<TableIndex> &right_tables, vector<Branch> &out_branches,
+	                   bool has_limit) const;
 	bool FlattenOR(const Expression &expr, const unordered_set<TableIndex> &left_tables,
-	               const unordered_set<TableIndex> &right_tables, vector<Branch> &out) const;
+	               const unordered_set<TableIndex> &right_tables, vector<Branch> &out, bool &has_in) const;
+	bool ShouldExpandIn(const LogicalOperator &join, const vector<Branch> &branches) const;
 	bool AddBranch(const Expression &left, const Expression &right, ExpressionType comparison_type,
 	               const unordered_set<TableIndex> &left_tables, const unordered_set<TableIndex> &right_tables,
 	               vector<Branch> &out) const;

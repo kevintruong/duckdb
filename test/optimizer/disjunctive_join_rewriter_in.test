@@ -14,6 +14,13 @@ CREATE TABLE r(x INTEGER, y INTEGER);
 statement ok
 INSERT INTO r VALUES (1, 1), (NULL, 2), (3, NULL), (NULL, NULL);
 
+# Keep the keys selective enough to exercise the hash branches.
+statement ok
+INSERT INTO l SELECT i, i + 1 FROM range(100, 200) t(i);
+
+statement ok
+INSERT INTO r SELECT i, i + 1 FROM range(100, 200) t(i);
+
 foreach join_type INNER LEFT RIGHT FULL SEMI ANTI
 
 query TT
@@ -60,7 +67,7 @@ physical_plan	<REGEX>:.*Blockwise Nl Join.*
 
 # Count IN entries and ordinary comparisons against the same branch limit.
 statement ok
-CREATE TABLE keys AS SELECT range(i, i + 16)::INTEGER[] AS k FROM range(4) t(i);
+CREATE TABLE keys AS SELECT range(i, i + 16)::INTEGER[] AS k FROM range(100) t(i);
 
 statement ok
 CREATE MACRO match_keys(v, a) AS v IN (
@@ -74,5 +81,63 @@ physical_plan	<REGEX>:.*Hash Join.*
 
 query TT
 EXPLAIN SELECT * FROM l JOIN keys ON l.alt = keys.k[1] OR match_keys(l.k, keys.k);
+----
+physical_plan	<REGEX>:.*Blockwise Nl Join.*
+
+# A small streaming limit can stop before the hash joins would finish building.
+foreach n 1 5
+
+query TT
+EXPLAIN SELECT 1 FROM l JOIN r ON l.k IN (r.x, r.y) LIMIT {n};
+----
+physical_plan	<REGEX>:.*Blockwise Nl Join.*
+
+endloop
+
+# Aggregation consumes the entire join even when its result is limited.
+query TT
+EXPLAIN SELECT count(*) FROM l JOIN r ON l.k IN (r.x, r.y) LIMIT 1;
+----
+physical_plan	<REGEX>:.*Hash Join.*
+
+# With very few input rows, even building and probing the branches costs more than comparing all pairs.
+query TT
+EXPLAIN SELECT * FROM (SELECT * FROM l LIMIT 10) t JOIN keys ON match_keys(t.k, keys.k);
+----
+physical_plan	<REGEX>:.*Blockwise Nl Join.*
+
+# Two low-cardinality keys together match every pair.
+statement ok
+CREATE TABLE probe AS SELECT i % 2 AS k FROM range(4096) t(i);
+
+statement ok
+CREATE TABLE build_side AS SELECT i % 2 AS x, (i + 1) % 2 AS y FROM range(4096) t(i);
+
+query TT
+EXPLAIN SELECT * FROM probe p JOIN build_side b ON p.k IN (b.x, b.y);
+----
+physical_plan	<REGEX>:.*Blockwise Nl Join.*
+
+# Explicit disjunctions retain their existing plan.
+query TT
+EXPLAIN SELECT * FROM probe p JOIN build_side b ON p.k = b.x OR p.k = b.y;
+----
+physical_plan	<REGEX>:.*Hash Join.*
+
+# Approximate distinct counts can exceed the number of integers in the key range.
+statement ok
+CREATE TABLE domains AS SELECT i % 16 AS k FROM range(1500) t(i);
+
+statement ok
+CREATE TABLE offsets AS SELECT
+    (i+0)%16 v0, (i+1)%16 v1, (i+2)%16 v2, (i+3)%16 v3,
+    (i+4)%16 v4, (i+5)%16 v5, (i+6)%16 v6, (i+7)%16 v7,
+    (i+8)%16 v8, (i+9)%16 v9, (i+10)%16 v10, (i+11)%16 v11,
+    (i+12)%16 v12, (i+13)%16 v13, (i+14)%16 v14, (i+15)%16 v15
+FROM range(1500) t(i);
+
+query TT
+EXPLAIN SELECT count(*) FROM domains JOIN offsets ON k IN (
+    v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15);
 ----
 physical_plan	<REGEX>:.*Blockwise Nl Join.*
