@@ -134,7 +134,8 @@ bool DisjunctiveJoinRewriter::ShouldRewrite(const LogicalOperator &join, const u
 	}
 
 	const Expression &expr = *any_join.condition;
-	if (expr.GetExpressionType() != ExpressionType::CONJUNCTION_OR) {
+	if (expr.GetExpressionType() != ExpressionType::CONJUNCTION_OR &&
+	    expr.GetExpressionType() != ExpressionType::COMPARE_IN) {
 		return false;
 	}
 
@@ -167,15 +168,32 @@ bool DisjunctiveJoinRewriter::FlattenOR(const Expression &expr, const unordered_
 		return true;
 	}
 
+	if (expr.GetExpressionType() == ExpressionType::COMPARE_IN) {
+		const auto &children = expr.Cast<BoundOperatorExpression>().GetChildren();
+		if (children.size() - 1 > MAX_BRANCH_COUNT - out.size()) {
+			return false;
+		}
+		for (idx_t i = 1; i < children.size(); i++) {
+			if (!AddBranch(*children[0], *children[i], ExpressionType::COMPARE_EQUAL, left_tables, right_tables, out)) {
+				return false;
+			}
+		}
+		return true;
+	}
+
 	if (expr.GetExpressionType() != ExpressionType::COMPARE_EQUAL &&
 	    expr.GetExpressionType() != ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
 		return false;
 	}
 
 	const auto &comp = expr.Cast<BoundFunctionExpression>();
-	auto &left = BoundComparisonExpression::Left(comp);
-	auto &right = BoundComparisonExpression::Right(comp);
+	return AddBranch(BoundComparisonExpression::Left(comp), BoundComparisonExpression::Right(comp),
+	                 expr.GetExpressionType(), left_tables, right_tables, out);
+}
 
+bool DisjunctiveJoinRewriter::AddBranch(const Expression &left, const Expression &right, ExpressionType comparison_type,
+                                        const unordered_set<TableIndex> &left_tables,
+                                        const unordered_set<TableIndex> &right_tables, vector<Branch> &out) const {
 	auto l_side = JoinSide::GetJoinSide(left, left_tables, right_tables);
 	auto r_side = JoinSide::GetJoinSide(right, left_tables, right_tables);
 
@@ -192,7 +210,7 @@ bool DisjunctiveJoinRewriter::FlattenOR(const Expression &expr, const unordered_
 		b.left_expr = right.Copy();
 		b.right_expr = left.Copy();
 	}
-	b.comparison_type = expr.GetExpressionType();
+	b.comparison_type = comparison_type;
 	out.push_back(std::move(b));
 	return true;
 }

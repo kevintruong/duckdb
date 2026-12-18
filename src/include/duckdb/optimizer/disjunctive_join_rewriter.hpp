@@ -43,6 +43,9 @@ private:
 	                   const unordered_set<TableIndex> &right_tables, vector<Branch> &out_branches) const;
 	bool FlattenOR(const Expression &expr, const unordered_set<TableIndex> &left_tables,
 	               const unordered_set<TableIndex> &right_tables, vector<Branch> &out) const;
+	bool AddBranch(const Expression &left, const Expression &right, ExpressionType comparison_type,
+	               const unordered_set<TableIndex> &left_tables, const unordered_set<TableIndex> &right_tables,
+	               vector<Branch> &out) const;
 
 	// Main builders for each join type
 	unique_ptr<LogicalOperator> BuildInnerJoin(const CTEInfo &left_cte, const CTEInfo &right_cte,

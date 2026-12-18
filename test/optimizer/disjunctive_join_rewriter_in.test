@@ -1,0 +1,78 @@
+# name: test/optimizer/disjunctive_join_rewriter_in.test
+# description: Treat IN lists of opposite-side join keys as disjunctions
+# group: [optimizer]
+
+statement ok
+CREATE TABLE l(k INTEGER, alt INTEGER);
+
+statement ok
+INSERT INTO l VALUES (1, 2), (1, 2), (2, 3), (4, NULL), (NULL, 1);
+
+statement ok
+CREATE TABLE r(x INTEGER, y INTEGER);
+
+statement ok
+INSERT INTO r VALUES (1, 1), (NULL, 2), (3, NULL), (NULL, NULL);
+
+foreach join_type INNER LEFT RIGHT FULL SEMI ANTI
+
+query TT
+EXPLAIN SELECT * FROM l {join_type} JOIN r ON l.k IN (r.x, r.y);
+----
+physical_plan	<REGEX>:.*Hash Join.*
+
+statement ok
+SET disabled_optimizers = 'disjunctive_join_rewriter';
+
+statement ok
+CREATE OR REPLACE TABLE expected AS SELECT * FROM l {join_type} JOIN r ON l.k IN (r.x, r.y);
+
+statement ok
+RESET disabled_optimizers;
+
+# Preserve duplicate input rows, overlapping keys and matches after an unknown comparison.
+query I
+WITH actual AS (SELECT * FROM l {join_type} JOIN r ON l.k IN (r.x, r.y))
+SELECT count(*) FROM (
+    (FROM actual EXCEPT ALL FROM expected)
+    UNION ALL
+    (FROM expected EXCEPT ALL FROM actual)
+) differences;
+----
+0
+
+endloop
+
+query TT
+EXPLAIN SELECT * FROM l JOIN r ON r.x IN (l.k, l.alt) OR l.k = r.y;
+----
+physical_plan	<REGEX>:.*Hash Join.*
+
+query TT
+EXPLAIN SELECT * FROM l JOIN r ON l.k NOT IN (r.x, r.y);
+----
+physical_plan	<REGEX>:.*Blockwise Nl Join.*
+
+query TT
+EXPLAIN SELECT * FROM l JOIN r ON l.k IN (r.x, l.alt);
+----
+physical_plan	<REGEX>:.*Blockwise Nl Join.*
+
+# Count IN entries and ordinary comparisons against the same branch limit.
+statement ok
+CREATE TABLE keys AS SELECT range(i, i + 16)::INTEGER[] AS k FROM range(4) t(i);
+
+statement ok
+CREATE MACRO match_keys(v, a) AS v IN (
+    a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8],
+    a[9], a[10], a[11], a[12], a[13], a[14], a[15], a[16]);
+
+query TT
+EXPLAIN SELECT * FROM l JOIN keys ON match_keys(l.k, keys.k);
+----
+physical_plan	<REGEX>:.*Hash Join.*
+
+query TT
+EXPLAIN SELECT * FROM l JOIN keys ON l.alt = keys.k[1] OR match_keys(l.k, keys.k);
+----
+physical_plan	<REGEX>:.*Blockwise Nl Join.*
