@@ -566,37 +566,6 @@ void BufferingLogSink::ResetAllBuffers() {
 	ResetLogBuffers();
 }
 
-InMemoryLogSinkScanState::InMemoryLogSinkScanState(LoggingTargetTable table) : LogSinkScanState(table) {
-}
-InMemoryLogSinkScanState::~InMemoryLogSinkScanState() {
-}
-
-InMemoryLogSink::InMemoryLogSink(DatabaseInstance &db_p) : BufferingLogSink(db_p, STANDARD_VECTOR_SIZE, true) {
-	log_sink_buffers[LoggingTargetTable::LOG_ENTRIES] =
-	    make_uniq<ColumnDataCollection>(Allocator::DefaultAllocator(), GetSchema(LoggingTargetTable::LOG_ENTRIES));
-	log_sink_buffers[LoggingTargetTable::LOG_CONTEXTS] =
-	    make_uniq<ColumnDataCollection>(Allocator::DefaultAllocator(), GetSchema(LoggingTargetTable::LOG_CONTEXTS));
-}
-
-void InMemoryLogSink::ResetAllBuffers() {
-	BufferingLogSink::ResetAllBuffers();
-
-	for (const auto &buffer : log_sink_buffers) {
-		buffer.second->Reset();
-	}
-}
-
-ColumnDataCollection &InMemoryLogSink::GetBuffer(LoggingTargetTable table) const {
-	auto res = log_sink_buffers.find(table);
-	if (res == log_sink_buffers.end()) {
-		throw InternalException("Failed to find table");
-	}
-	return *res->second;
-}
-
-InMemoryLogSink::~InMemoryLogSink() {
-}
-
 BufferingLogSink::~BufferingLogSink() {
 }
 
@@ -718,11 +687,6 @@ void BufferingLogSink::Truncate() {
 	ResetAllBuffers();
 }
 
-void InMemoryLogSink::FlushChunk(LoggingTargetTable table, DataChunk &chunk) {
-	D_ASSERT(table == LoggingTargetTable::LOG_ENTRIES || table == LoggingTargetTable::LOG_CONTEXTS);
-	log_sink_buffers[table]->Append(chunk);
-}
-
 void BufferingLogSink::FlushAllInternal() {
 	if (normalize_contexts) {
 		FlushInternal(LoggingTargetTable::LOG_ENTRIES);
@@ -757,33 +721,6 @@ void BufferingLogSink::WriteLoggingContext(const RegisteredLoggingContext &conte
 	}
 
 	WriteLoggingContextsToChunk(*log_contexts_buffer, context, col);
-}
-
-bool InMemoryLogSink::CanScan(LoggingTargetTable table) {
-	unique_lock<mutex> lck(lock);
-	return IsEnabledInternal(table);
-}
-
-unique_ptr<LogSinkScanState> InMemoryLogSink::CreateScanState(LoggingTargetTable table) const {
-	return make_uniq<InMemoryLogSinkScanState>(table);
-}
-
-bool InMemoryLogSink::Scan(LogSinkScanState &state, DataChunk &result) const {
-	unique_lock<mutex> lck(lock);
-	auto &in_mem_scan_state = state.Cast<InMemoryLogSinkScanState>();
-	return GetBuffer(in_mem_scan_state.table).Scan(in_mem_scan_state.scan_state, result);
-}
-
-optional_idx InMemoryLogSink::GetScanRowCount(LoggingTargetTable table) const {
-	unique_lock<mutex> lck(lock);
-	return GetBuffer(table).Count();
-}
-
-void InMemoryLogSink::InitializeScan(LogSinkScanState &state) const {
-	unique_lock<mutex> lck(lock);
-	auto &in_mem_scan_state = state.Cast<InMemoryLogSinkScanState>();
-	GetBuffer(in_mem_scan_state.table)
-	    .InitializeScan(in_mem_scan_state.scan_state, ColumnDataScanProperties::DISALLOW_ZERO_COPY);
 }
 
 } // namespace duckdb

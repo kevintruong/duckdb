@@ -13,7 +13,10 @@ struct DuckDBLogData : public GlobalTableFunctionState {
 	explicit DuckDBLogData(shared_ptr<LogSink> log_sink_p) : log_sink(std::move(log_sink_p)) {
 		scan_state = log_sink->CreateScanState(LoggingTargetTable::LOG_ENTRIES);
 		log_sink->InitializeScan(*scan_state);
-		total_rows = log_sink->GetScanRowCount(LoggingTargetTable::LOG_ENTRIES);
+		total_rows = scan_state->row_count;
+		if (!total_rows.IsValid()) {
+			total_rows = log_sink->GetScanRowCount(LoggingTargetTable::LOG_ENTRIES);
+		}
 	}
 
 	//! The log sink we are scanning

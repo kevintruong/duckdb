@@ -59,6 +59,8 @@ public:
 	}
 
 	LoggingTargetTable table;
+	//! Cardinality of this execution's view, when the sink provides a snapshot.
+	optional_idx row_count;
 };
 
 // Interface for Log Sink
@@ -315,18 +317,10 @@ private:
 	void SetPaths(const string &base_path);
 };
 
-//! State for scanning the in memory buffers
-class InMemoryLogSinkScanState : public LogSinkScanState {
-public:
-	explicit InMemoryLogSinkScanState(LoggingTargetTable table);
-	~InMemoryLogSinkScanState() override;
+struct InMemoryLogStorage;
 
-	ColumnDataScanState scan_state;
-};
-
-//! The InMemoryLogSink implements a log sink that is backed by ColumnDataCollection's. It only support normalized
-//! mode and support a basic single-threaded scan. TODO: improve?
-class InMemoryLogSink : public BufferingLogSink {
+//! The memory sink publishes normalized entries and contexts in immutable batches.
+class InMemoryLogSink : public LogSink {
 public:
 	explicit InMemoryLogSink(DatabaseInstance &db);
 	~InMemoryLogSink() override;
@@ -335,26 +329,23 @@ public:
 		return "InMemoryLogSink";
 	}
 
-	//! Implement LogSink Single-threaded scan interface
+	void WriteLogEntry(timestamp_t timestamp, LogLevel level, const string &log_type, const string &log_message,
+	                   const RegisteredLoggingContext &context) override;
+	void WriteLogEntries(DataChunk &chunk, const RegisteredLoggingContext &context) override;
+	void FlushAll() override;
+	void Flush(LoggingTargetTable table) override;
+	void Truncate() override;
+	void UpdateConfig(DatabaseInstance &db, case_insensitive_map_t<Value> &config) override;
+	bool IsEnabled(LoggingTargetTable table) override;
+
 	bool CanScan(LoggingTargetTable table) override;
 	unique_ptr<LogSinkScanState> CreateScanState(LoggingTargetTable table) const override;
 	bool Scan(LogSinkScanState &state, DataChunk &result) const override;
 	void InitializeScan(LogSinkScanState &state) const override;
 	optional_idx GetScanRowCount(LoggingTargetTable table) const override;
 
-protected:
-	/// Implement BufferingLogSink interface
-
-	//! Flushes a chunk to the corresponding ColumnDataCollection
-	void FlushChunk(LoggingTargetTable table, DataChunk &chunk) override;
-	//! Resets the all ColumnDataCollection's
-	void ResetAllBuffers() override;
-
 private:
-	//! Helper function to get the buffer
-	ColumnDataCollection &GetBuffer(LoggingTargetTable table) const;
-
-	map<LoggingTargetTable, unique_ptr<ColumnDataCollection>> log_sink_buffers;
+	unique_ptr<InMemoryLogStorage> storage;
 };
 
 } // namespace duckdb
