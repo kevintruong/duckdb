@@ -100,7 +100,13 @@ struct InMemoryLogStorage {
 
 	void Flush(bool entries, bool contexts) {
 		auto needs_batch = [&] {
-			return !only_full && ((entries && !pending.entries.empty()) || (contexts && !pending.contexts.empty()));
+			if (only_full) {
+				return false;
+			}
+			if (!entries && !contexts) {
+				throw InvalidConfigurationException("Cannot flush disabled logging target");
+			}
+			return (entries && !pending.entries.empty()) || (contexts && !pending.contexts.empty());
 		};
 		Update(needs_batch, [&](const shared_ptr<MemoryLogBatch> &batch) {
 			if (!batch) {
@@ -117,9 +123,9 @@ struct InMemoryLogStorage {
 	}
 
 	template <class T>
-	static void ReserveOne(vector<T> &rows) {
+	void ReserveOne(vector<T> &rows) const {
 		if (rows.size() == rows.capacity()) {
-			rows.reserve(rows.size() * 2 + 1);
+			rows.reserve(MinValue<idx_t>(rows.size() * 2 + 1, MaxValue<idx_t>(buffer_limit, 1)));
 		}
 	}
 
@@ -200,9 +206,6 @@ void InMemoryLogSink::FlushAll() {
 }
 
 void InMemoryLogSink::Flush(LoggingTargetTable table) {
-	if (!IsEnabled(table)) {
-		throw InvalidConfigurationException("Cannot flush disabled logging target");
-	}
 	storage->Flush(table == LoggingTargetTable::LOG_ENTRIES, table == LoggingTargetTable::LOG_CONTEXTS);
 }
 
@@ -314,6 +317,7 @@ static void WriteContexts(DataChunk &out, idx_t out_offset, const vector<Registe
 }
 
 bool InMemoryLogSink::Scan(LogSinkScanState &state, DataChunk &result) const {
+	// Output allocation can spill and log back into this sink. Only read the pinned directory here.
 	auto &cursor = state.Cast<InMemoryLogSinkScanState>();
 	result.Reset();
 	idx_t written = 0;

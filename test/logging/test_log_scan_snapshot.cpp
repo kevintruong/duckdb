@@ -99,3 +99,71 @@ TEST_CASE("Memory log scan keeps its partial final chunk after truncate", "[logg
 	auto fresh = OpenScan(*sink, ENTRIES);
 	CHECK(ReadRemaining(*sink, *fresh).empty());
 }
+
+namespace {
+
+struct LoggingAllocation : PrivateAllocatorData {
+	optional_ptr<LogSink> sink;
+
+	static data_ptr_t Allocate(PrivateAllocatorData *data, idx_t size) {
+		auto &state = data->Cast<LoggingAllocation>();
+		if (state.sink) {
+			auto &sink = *state.sink;
+			state.sink = nullptr;
+			// A spill while allocating scan output can log a filesystem write on this thread.
+			WriteMessage(sink, 9, "spill");
+			sink.FlushAll();
+		}
+		return Allocator::DefaultAllocate(data, size);
+	}
+};
+
+} // namespace
+
+TEST_CASE("Memory log scans allow logging during output allocation", "[logging]") {
+	DuckDB db(nullptr);
+	auto sink = db.instance->GetLogManager().GetLogSink();
+	sink->Truncate();
+	const string message(4096, 'x');
+	WriteMessage(*sink, 7, message);
+	sink->FlushAll();
+	auto scan = OpenScan(*sink, ENTRIES);
+
+	Allocator allocator(LoggingAllocation::Allocate, Allocator::DefaultFree, Allocator::DefaultReallocate,
+	                    make_uniq<LoggingAllocation>());
+	DataChunk chunk;
+	chunk.Initialize(allocator, LogSink::GetSchema(ENTRIES));
+	auto &state = allocator.GetPrivateData()->Cast<LoggingAllocation>();
+	state.sink = *sink;
+	REQUIRE(sink->Scan(*scan, chunk));
+	REQUIRE_FALSE(state.sink);
+	REQUIRE(chunk.size() == 1);
+	CHECK(chunk.GetValue(4, 0).ToString() == message);
+	CHECK_FALSE(sink->Scan(*scan, chunk));
+
+	auto fresh = OpenScan(*sink, ENTRIES);
+	const LogRows expected {{7, message}, {9, "spill"}};
+	CHECK(ReadRemaining(*sink, *fresh) == expected);
+}
+
+TEST_CASE("Memory log full-buffer mode ignores manual flushes", "[logging]") {
+	DuckDB db(nullptr);
+	auto sink = db.instance->GetLogManager().GetLogSink();
+	case_insensitive_map_t<Value> config {{"buffer_size", Value::UBIGINT(2)},
+	                                      {"only_flush_on_full_buffer", Value(true)}};
+	sink->UpdateConfig(*db.instance, config);
+	WriteMessage(*sink, 7, "first");
+	sink->FlushAll();
+	sink->Flush(ENTRIES);
+	sink->Flush(CONTEXTS);
+	sink->Flush(LoggingTargetTable::ALL_LOGS);
+	CHECK(sink->GetScanRowCount(ENTRIES).GetIndex() == 0);
+	CHECK(sink->GetScanRowCount(CONTEXTS).GetIndex() == 0);
+
+	WriteMessage(*sink, 7, "second");
+	CHECK(sink->GetScanRowCount(ENTRIES).GetIndex() == 2);
+	CHECK(sink->GetScanRowCount(CONTEXTS).GetIndex() == 1);
+	config = {{"only_flush_on_full_buffer", Value(false)}};
+	sink->UpdateConfig(*db.instance, config);
+	REQUIRE_THROWS_WITH(sink->Flush(LoggingTargetTable::ALL_LOGS), Catch::Contains("disabled logging target"));
+}
