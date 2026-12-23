@@ -54,9 +54,10 @@ struct FunctionStatisticsPruneInput {
 struct FunctionStatisticsInput {
 	FunctionStatisticsInput(BoundFunctionExpression &expr_p, cow_ptr<FunctionData> &bind_data_p,
 	                        vector<BaseStatistics> &child_stats_p, unique_ptr<Expression> *expr_ptr_p,
-	                        optional_ptr<StatisticsPropagator> propagator_p = nullptr)
+	                        optional_ptr<StatisticsPropagator> propagator_p = nullptr,
+	                        bool is_fallibility_probe_p = false)
 	    : expr(expr_p), bind_data(bind_data_p), child_stats(child_stats_p), expr_ptr(expr_ptr_p),
-	      propagator(propagator_p) {
+	      propagator(propagator_p), is_fallibility_probe(is_fallibility_probe_p) {
 	}
 
 	BoundFunctionExpression &expr;
@@ -80,6 +81,8 @@ struct FunctionStatisticsInput {
 	DUCKDB_API unique_ptr<BaseStatistics> TryPropagateLambdaStats(ClientContext &context, idx_t lambda_arg_idx,
 	                                                              vector<unique_ptr<BaseStatistics>> arg_stats,
 	                                                              vector<unique_ptr<BaseStatistics>> capture_stats);
+	//! The expression is a disposable copy used to prove that it cannot throw on the current input.
+	bool is_fallibility_probe;
 };
 
 struct FunctionModifiedDatabasesInput {

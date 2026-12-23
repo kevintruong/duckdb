@@ -1,0 +1,180 @@
+# name: test/optimizer/pushdown/statistics_pure_filter_retry.test
+# description: Losing a pushdown barrier alone should not move a pure filter past volatile expressions
+# group: [pushdown]
+
+statement ok
+CREATE TABLE a(k INTEGER, x INTEGER, p VARCHAR);
+
+statement ok
+INSERT INTO a VALUES (1, 1, '1'), (2, 2, 'bad'), (3, 3, '3');
+
+statement ok
+CREATE SEQUENCE agg_calls;
+
+# Simplifying the grouping key must not move HAVING below the aggregate.
+query II
+SELECT CASE WHEN (x > 999 AND CAST(p AS INTEGER) > 0) OR x > 0 THEN k END AS g,
+       sum(nextval('agg_calls')) > 0
+FROM a GROUP BY 1 HAVING g = 3;
+----
+3	true
+
+query I
+SELECT currval('agg_calls');
+----
+3
+
+statement error
+SELECT CASE WHEN (x > 999 AND CAST(p AS INTEGER) > 0) OR x > 0 THEN k END AS g,
+       sum(CAST(p AS INTEGER))
+FROM a GROUP BY 1 HAVING g = 3;
+----
+Could not convert string 'bad' to INT32
+
+statement ok
+CREATE TABLE b(k INTEGER);
+
+statement ok
+INSERT INTO b VALUES (1), (3);
+
+statement ok
+CREATE SEQUENCE join_calls;
+
+statement ok
+CREATE SEQUENCE output_calls;
+
+# Removing the ANTI join must not move the filter below the volatile projection.
+query II
+SELECT q.k, q.v > 0
+FROM (SELECT k, x, nextval('output_calls') AS v FROM a) q
+ANTI JOIN b ON ((q.x > 999 AND nextval('join_calls') > 0) OR q.x < 0)
+WHERE q.k = 3;
+----
+3	true
+
+query I
+SELECT currval('output_calls');
+----
+3
+
+# A throwing conjunct on an aggregate can trigger a retry for the entire HAVING clause.
+statement ok
+CREATE SEQUENCE limited_calls MAXVALUE 2;
+
+statement error
+SELECT CASE WHEN (x > 999 AND CAST(p AS INTEGER) > 0) OR x > 0 THEN k END AS g,
+       sum(nextval('limited_calls'))
+FROM a GROUP BY 1
+HAVING g = 3 AND CAST(sum(x)::VARCHAR AS INTEGER) > 0;
+----
+reached maximum value of sequence
+
+# A filter in the other UNION branch can independently trigger a retry.
+statement ok
+CREATE SEQUENCE branch_calls;
+
+query II rowsort
+SELECT CASE WHEN (x > 999 AND CAST(p AS INTEGER) > 0) OR x > 0 THEN k END AS g,
+       sum(nextval('branch_calls')) > 0
+FROM a GROUP BY 1 HAVING g = 3
+UNION ALL
+SELECT k, false FROM (
+	SELECT k, CASE WHEN (x > 999 AND CAST(p AS INTEGER) > 0) OR x > 0 THEN k::VARCHAR END AS h FROM a
+) t WHERE CAST(h AS INTEGER) = 1;
+----
+1	false
+3	true
+
+query I
+SELECT currval('branch_calls');
+----
+3
+
+statement error
+SELECT CASE WHEN (x > 999 AND CAST(p AS INTEGER) > 0) OR x > 0 THEN k END AS g,
+       sum(CAST(p AS INTEGER))
+FROM a GROUP BY 1 HAVING g = 3
+UNION ALL
+SELECT k, 0 FROM (
+	SELECT k, CASE WHEN (x > 999 AND CAST(p AS INTEGER) > 0) OR x > 0 THEN k::VARCHAR END AS h FROM a
+) t WHERE CAST(h AS INTEGER) = 1;
+----
+Could not convert string 'bad' to INT32
+
+# Removing the volatile ANTI join early can expose the unmatched row to the ON cast.
+statement ok
+CREATE TABLE matches AS SELECT i::INTEGER AS k, 3 AS v FROM range(1, 100) t(i) WHERE i <> 2;
+
+query I
+SELECT q.k
+FROM (SELECT a.k, a.x, m.v FROM a LEFT JOIN matches m ON a.k = m.k AND CAST(a.p AS INTEGER) > 0) q
+ANTI JOIN matches z ON (q.x > 999 AND random() > 0) OR q.x < 0
+WHERE q.v = 3
+ORDER BY 1;
+----
+1
+3
+
+statement ok
+INSERT INTO matches VALUES (2, 3);
+
+statement error
+SELECT q.k
+FROM (SELECT a.k, a.x, m.v FROM a LEFT JOIN matches m ON a.k = m.k AND CAST(a.p AS INTEGER) > 0) q
+ANTI JOIN matches z ON (q.x > 999 AND random() > 0) OR q.x < 0
+WHERE q.v = 3
+ORDER BY 1;
+----
+Could not convert string 'bad' to INT32
+
+# A throwing conjunct must not let the pure filter move past nextval.
+statement ok
+CREATE SEQUENCE anti_calls;
+
+query II
+SELECT q.k, q.v > 0
+FROM (SELECT k, x, nextval('anti_calls') AS v FROM a) q
+ANTI JOIN b ON (q.x > 999 AND random() > 0) OR q.x < 0
+WHERE q.k = 3 AND CAST(q.v::VARCHAR AS INTEGER) > 0;
+----
+3	true
+
+query I
+SELECT currval('anti_calls');
+----
+3
+
+statement ok
+CREATE SEQUENCE projection_calls;
+
+query II
+SELECT g, v > 0 FROM (
+	SELECT CASE WHEN (x > 999 AND random() > 0) OR x > 0 THEN k END AS g, nextval('projection_calls') AS v FROM a
+) q WHERE g = 3 AND CAST(v::VARCHAR AS INTEGER) > 0;
+----
+3	true
+
+query I
+SELECT currval('projection_calls');
+----
+3
+
+# CTE pushdown must still see the original partition expression.
+statement ok
+CREATE TABLE partitions AS SELECT x, k <> 2 AS flag FROM a;
+
+statement ok
+CREATE SEQUENCE window_calls;
+
+query II
+WITH m AS MATERIALIZED (SELECT * FROM partitions)
+SELECT count(*), min(v) > 0 FROM (
+	SELECT flag, sum(nextval('window_calls')) OVER (PARTITION BY (x > 999 AND random() > 0) OR flag) AS v FROM m
+) q WHERE flag;
+----
+2	true
+
+query I
+SELECT currval('window_calls');
+----
+3

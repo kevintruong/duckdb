@@ -74,6 +74,15 @@ void StatisticsPropagator::RelaxJoinConditionVerificationStats(Expression &expr)
 	ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) { RelaxJoinConditionVerificationStats(child); });
 }
 
+unique_ptr<BaseStatistics> StatisticsPropagator::PropagatePushdownBinding(unique_ptr<Expression> &expr) {
+	// Preserve expressions that block pushdown until the final statistics pass.
+	if (mode == StatisticsPropagationMode::FILTER_SIMPLIFICATION && (expr->IsVolatile() || expr->CanThrow())) {
+		auto copy = expr->Copy();
+		return PropagateExpression(copy);
+	}
+	return PropagateExpression(expr);
+}
+
 unique_ptr<NodeStatistics> StatisticsPropagator::PropagateStatistics(LogicalOperator &node,
                                                                      unique_ptr<LogicalOperator> &node_ptr) {
 	propagation_path.emplace_back(node_ptr);
@@ -204,7 +213,7 @@ unique_ptr<BaseStatistics> StatisticsPropagator::PropagateExpression(Expression 
 	case ExpressionClass::BOUND_AGGREGATE:
 		return PropagateExpression(expr.Cast<BoundAggregateExpression>(), expr_ptr);
 	case ExpressionClass::BOUND_CASE:
-		return PropagateExpression(expr.Cast<BoundCaseExpression>(), expr_ptr);
+		return PropagateExpression(expr.Cast<BoundCaseExpression>());
 	case ExpressionClass::BOUND_CONJUNCTION:
 		return PropagateExpression(expr.Cast<BoundConjunctionExpression>(), expr_ptr);
 	case ExpressionClass::BOUND_FUNCTION:
