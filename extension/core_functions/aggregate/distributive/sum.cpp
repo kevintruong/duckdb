@@ -533,6 +533,7 @@ AggregateFunction GetSumAggregateNoOverflow(const LogicalType &input_type) {
 	    input_type, LogicalType::HUGEINT);
 	function.GetSignature().GetParameter(0).SetName("arg");
 	function.SetName("sum_no_overflow");
+	function.SetUpdateWithoutAllocationCallback([](const_data_ptr_t) { return true; });
 	function.SetOrderDependent(AggregateOrderDependent::NOT_ORDER_DEPENDENT);
 	function.SetBindCallback(SumNoOverflowBind);
 	function.SetSerializeCallback(SumNoOverflowSerialize);
@@ -670,6 +671,7 @@ AggregateFunction GetSumAggregate(PhysicalType type) {
 		auto function =
 		    AggregateFunction::UnaryAggregate<SumState<hugeint_t>, int64_t, hugeint_t, SumToHugeintOperation>(
 		        LogicalType::BIGINT, LogicalType::HUGEINT);
+		function.SetUpdateWithoutAllocationCallback([](const_data_ptr_t) { return true; });
 		function.GetSignature().GetParameter(0).SetName("arg");
 		function.SetStatisticsCallback(SumPropagateStats);
 		function.SetOrderDependent(AggregateOrderDependent::NOT_ORDER_DEPENDENT);

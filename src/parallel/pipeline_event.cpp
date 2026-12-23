@@ -3,6 +3,35 @@
 
 namespace duckdb {
 
+bool ScanGroup::TryStart(const InterruptState &interrupt, bool wait_for_sample) {
+	lock_guard<mutex> guard(lock);
+	if (active < workers && (first_finished || !wait_for_sample)) {
+		active++;
+		return true;
+	}
+	waiting.push_back(interrupt);
+	return false;
+}
+
+void ScanGroup::Finish() {
+	vector<InterruptState> ready;
+	{
+		lock_guard<mutex> guard(lock);
+		D_ASSERT(active);
+		active--;
+		first_finished = true;
+		// The first completion may also release helpers that waited despite an idle slot.
+		while (active < workers && !waiting.empty()) {
+			ready.push_back(waiting.front());
+			waiting.pop_front();
+			active++;
+		}
+	}
+	for (auto &task : ready) {
+		task.Callback();
+	}
+}
+
 PipelineEvent::PipelineEvent(shared_ptr<Pipeline> pipeline_p) : BasePipelineEvent(std::move(pipeline_p)) {
 }
 
