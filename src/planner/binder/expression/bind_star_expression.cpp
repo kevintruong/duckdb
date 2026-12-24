@@ -542,8 +542,9 @@ unique_ptr<ParsedExpression> BaseSelectBinder::TryRewriteQualifiedCountStar(cons
 	return result;
 }
 
-void Binder::ExpandStarExpression(unique_ptr<ParsedExpression> expr,
-                                  vector<unique_ptr<ParsedExpression>> &new_select_list) {
+bool Binder::ExpandStarExpression(unique_ptr<ParsedExpression> expr,
+                                  vector<unique_ptr<ParsedExpression>> &new_select_list,
+                                  optional_ptr<const star_dependency_callback_t> collect_dependency) {
 	TryTransformStarLike(expr);
 
 	StarExpression *star = nullptr;
@@ -555,12 +556,37 @@ void Binder::ExpandStarExpression(unique_ptr<ParsedExpression> expr,
 		// no star expression: add it as-is
 		D_ASSERT(!star);
 		new_select_list.push_back(std::move(expr));
-		return;
+		return false;
 	}
 	D_ASSERT(star);
 	vector<unique_ptr<ParsedExpression>> star_list;
-	//! Expand the star that we found into a new list of expressions
-	bind_context.GenerateAllColumnExpressions(*star, star_list);
+	StarExpansionInfo expansion_info;
+	auto has_unknown_column_count = bind_context.GenerateAllColumnExpressions(
+	    *star, star_list, star->ReplaceList().empty() ? nullptr : &expansion_info);
+	auto bind_dependency = [&](unique_ptr<ParsedExpression> dependency) {
+		if (collect_dependency) {
+			(*collect_dependency)(std::move(dependency));
+		} else {
+			ExpressionBinder::BindForTableNames(*this, std::move(dependency));
+		}
+	};
+	for (auto &replacement : expansion_info.unmatched_replacements) {
+		// Bind copies in the original scope so macro substitution decides which arguments get bound.
+		if (star_type != StarExpressionType::UNPACKED) {
+			auto dependency = expr->Copy();
+			ReplaceStarExpression(dependency, replacement);
+			bind_dependency(std::move(dependency));
+			continue;
+		}
+		// Try the replacement in each uncertain slot without shifting the other arguments.
+		for (auto position : expansion_info.unknown_column_positions) {
+			auto dependency =
+			    CreateUnpackedStarDependency(*expr, star_list, *star, position, replacement, has_unknown_column_count);
+			if (dependency) {
+				bind_dependency(std::move(dependency));
+			}
+		}
+	}
 
 	unique_ptr<duckdb_re2::RE2> regex;
 	if (star->Expression()) {
@@ -672,9 +698,9 @@ void Binder::ExpandStarExpression(unique_ptr<ParsedExpression> expr,
 		if (StarExpression::IsColumnsUnpacked(*expr)) {
 			throw BinderException("*COLUMNS not allowed at the root level, use COLUMNS instead");
 		}
-		ReplaceUnpackedStarExpression(expr, star_list, copied_star, regex.get());
+		ReplaceUnpackedStarExpression(expr, star_list, copied_star, regex.get(), has_unknown_column_count);
 		new_select_list.push_back(std::move(expr));
-		return;
+		return false;
 	}
 	for (idx_t i = 0; i < star_list.size(); i++) {
 		auto new_expr = expr->Copy();
@@ -694,13 +720,16 @@ void Binder::ExpandStarExpression(unique_ptr<ParsedExpression> expr,
 		}
 		new_select_list.push_back(std::move(new_expr));
 	}
+	return has_unknown_column_count;
 }
 
-void Binder::ExpandStarExpressions(vector<unique_ptr<ParsedExpression>> &select_list,
+bool Binder::ExpandStarExpressions(vector<unique_ptr<ParsedExpression>> &select_list,
                                    vector<unique_ptr<ParsedExpression>> &new_select_list) {
+	bool has_unknown_column_count = false;
 	for (auto &select_element : select_list) {
-		ExpandStarExpression(std::move(select_element), new_select_list);
+		has_unknown_column_count |= ExpandStarExpression(std::move(select_element), new_select_list);
 	}
+	return has_unknown_column_count;
 }
 
 } // namespace duckdb

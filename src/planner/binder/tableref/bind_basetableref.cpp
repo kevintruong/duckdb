@@ -14,8 +14,10 @@
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/main/settings/extensions.hpp"
 #include "duckdb/main/settings/security.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_cteref.hpp"
+#include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/expression_binder/constant_binder.hpp"
 #include "duckdb/catalog/catalog_search_path.hpp"
 #include "duckdb/planner/tableref/bound_at_clause.hpp"
@@ -151,9 +153,10 @@ BoundStatement Binder::BindDummyTableForNames(const Identifier &alias) {
 	auto table_index = GenerateTableIndex();
 	vector<LogicalType> types {LogicalType::INTEGER};
 	vector<Identifier> names {Identifier("__dummy_col" + to_string(table_index.index))};
-	bind_context.AddGenericBinding(table_index, alias, names, types);
+	bind_context.AddGenericBinding(table_index, alias, names, types, true);
 
 	BoundStatement result;
+	result.has_unknown_column_count = true;
 	result.types = std::move(types);
 	result.names = std::move(names);
 	result.plan = make_uniq<LogicalDummyScan>(table_index);
@@ -184,17 +187,30 @@ BoundStatement Binder::Bind(BaseTableRef &ref) {
 		auto index = GenerateTableIndex();
 
 		auto alias = ref.alias.empty() ? ref.Table() : ref.alias;
-		auto names = BindContext::AliasColumnNames(alias, ctebinding->GetColumnNames(), ref.column_name_alias);
-
-		bind_context.AddGenericBinding(index, alias, names, ctebinding->GetColumnTypes());
-
-		bool is_recurring = ref.GetQualifiedName().Schema() == "recurring";
+		auto &cte_names = ctebinding->GetColumnNames();
+		const bool is_recurring = ref.GetQualifiedName().Schema() == "recurring";
 
 		BoundStatement result;
 		result.types = ctebinding->GetColumnTypes();
-		result.names = names;
-		result.plan =
-		    make_uniq<LogicalCTERef>(index, ctebinding->GetIndex(), result.types, std::move(names), is_recurring);
+		result.has_unknown_column_count = ctebinding->has_unknown_column_count;
+		if (result.has_unknown_column_count && ref.column_name_alias.size() > cte_names.size()) {
+			result.names = BindContext::AliasColumnNames(alias, ref.column_name_alias, {});
+			// Place extra discovery columns above the reference so its width still matches the CTE.
+			auto cte_ref =
+			    make_uniq<LogicalCTERef>(index, ctebinding->GetIndex(), result.types, cte_names, is_recurring);
+			index = GenerateTableIndex();
+			auto projection = LogicalProjection::CreateIdentity(index, std::move(cte_ref));
+			while (result.types.size() < result.names.size()) {
+				result.types.push_back(LogicalType::SQLNULL);
+				projection->expressions.push_back(make_uniq<BoundConstantExpression>(Value()));
+			}
+			result.plan = std::move(projection);
+		} else {
+			result.names = BindContext::AliasColumnNames(alias, cte_names, ref.column_name_alias);
+			result.plan =
+			    make_uniq<LogicalCTERef>(index, ctebinding->GetIndex(), result.types, result.names, is_recurring);
+		}
+		bind_context.AddGenericBinding(index, alias, result.names, result.types, result.has_unknown_column_count);
 		return result;
 	}
 
@@ -211,14 +227,19 @@ BoundStatement Binder::Bind(BaseTableRef &ref) {
 	// we still didn't find the table
 	if (GetBindingMode() == BindingMode::EXTRACT_NAMES || GetBindingMode() == BindingMode::EXTRACT_QUALIFIED_NAMES) {
 		if (!table_or_view || table_or_view->type == CatalogType::TABLE_ENTRY) {
-			// if we are in EXTRACT_NAMES or EXTRACT_QUALIFIED_NAMES, we create a dummy table ref
+			// Bind extractable table metadata without opening a scan.
 			if (GetBindingMode() == BindingMode::EXTRACT_QUALIFIED_NAMES) {
 				AddTableName(ref.ToString());
 			} else {
 				AddTableName(ref.Table().GetIdentifierName());
 			}
 
-			return BindDummyTableForNames(ref.alias.empty() ? ref.Table() : ref.alias);
+			auto &alias = ref.alias.empty() ? ref.Table() : ref.alias;
+			if (table_or_view) {
+				return BindTableMetadataForNames(table_or_view->Cast<TableCatalogEntry>(), alias,
+				                                 ref.column_name_alias);
+			}
+			return BindDummyTableForNames(alias);
 		}
 	}
 	if (!table_or_view) {

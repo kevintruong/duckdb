@@ -36,6 +36,11 @@ struct UsingColumnSet {
 	vector<BindingAlias> bindings;
 };
 
+struct StarExpansionInfo {
+	vector<unique_ptr<ParsedExpression>> unmatched_replacements;
+	vector<idx_t> unknown_column_positions;
+};
+
 enum class ColumnBindType { EXPAND_GENERATED_COLUMNS, DO_NOT_EXPAND_GENERATED_COLUMNS };
 
 //! The BindContext object keeps track of all the tables and columns that are
@@ -61,7 +66,8 @@ public:
 	//! or throws an exception if the column could not be bound.
 	BindResult BindColumn(const ColumnRefExpression &colref, idx_t depth);
 	string BindColumn(const PositionalReferenceExpression &ref, Identifier &table_name, Identifier &column_name);
-	unique_ptr<ColumnRefExpression> PositionToColumn(const PositionalReferenceExpression &ref);
+	unique_ptr<ColumnRefExpression> PositionToColumn(const PositionalReferenceExpression &ref,
+	                                                 bool allow_unknown_width);
 
 	unique_ptr<ParsedExpression> ExpandGeneratedColumn(TableBinding &table_binding, const Identifier &column_name);
 
@@ -85,7 +91,8 @@ public:
 	//! Generate column expressions for all columns that are present in the
 	//! referenced tables. This is used to resolve the * expression in a
 	//! selection list.
-	void GenerateAllColumnExpressions(StarExpression &expr, vector<unique_ptr<ParsedExpression>> &new_select_list);
+	bool GenerateAllColumnExpressions(StarExpression &expr, vector<unique_ptr<ParsedExpression>> &new_select_list,
+	                                  optional_ptr<StarExpansionInfo> expansion_info = nullptr);
 
 	const vector<unique_ptr<Binding>> &GetBindingsList() {
 		return bindings_list;
@@ -117,10 +124,10 @@ public:
 	void AddSubquery(TableIndex index, const Identifier &alias, TableFunctionRef &ref, BoundStatement &subquery);
 	//! Adds a binding to a catalog entry with a given alias to the BindContext.
 	void AddEntryBinding(TableIndex index, const Identifier &alias, const vector<Identifier> &names,
-	                     const vector<LogicalType> &types, StandardEntry &entry);
+	                     const vector<LogicalType> &types, StandardEntry &entry, bool has_unknown_column_count = false);
 	//! Adds a base table with the given alias to the BindContext.
 	void AddGenericBinding(TableIndex index, const Identifier &alias, const vector<Identifier> &names,
-	                       const vector<LogicalType> &types);
+	                       const vector<LogicalType> &types, bool has_unknown_column_count = false);
 
 	//! Registers an alternative name for a column of the binding with the given index
 	//! The alias can be bound like a regular column, but is not emitted by *

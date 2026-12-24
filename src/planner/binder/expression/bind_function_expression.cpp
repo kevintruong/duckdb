@@ -420,8 +420,11 @@ BindResult ExpressionBinder::BindFunction(const FunctionExpression &function, Sc
 	if (error.HasError()) {
 		return BindResult(std::move(error));
 	}
-	if (binder.GetBindingMode() == BindingMode::EXTRACT_NAMES ||
-	    binder.GetBindingMode() == BindingMode::EXTRACT_QUALIFIED_NAMES) {
+	const auto mode = binder.GetBindingMode();
+	const bool extract_names = mode == BindingMode::EXTRACT_NAMES || mode == BindingMode::EXTRACT_QUALIFIED_NAMES;
+	// Preserve exact ROW arity even when extraction leaves its individual fields untyped.
+	if (extract_names && (function.HasUnknownArgumentCount() ||
+	                      !(func.internal && func.name == "row" && func.ParentCatalog().IsSystemCatalog()))) {
 		return BindResult(make_uniq<BoundConstantExpression>(Value(LogicalType::SQLNULL)));
 	}
 

@@ -305,8 +305,13 @@ void Binder::PrepareModifiers(OrderBinder &order_binder, QueryNode &statement, B
 
 static unique_ptr<Expression> CreateOrderExpression(unique_ptr<Expression> expr, const vector<Identifier> &names,
                                                     const vector<LogicalType> &sql_types, TableIndex table_index,
-                                                    ProjectionIndex index, idx_t column_count) {
+                                                    ProjectionIndex index, idx_t column_count,
+                                                    bool has_unknown_column_count) {
 	if (index >= column_count) {
+		// The maximum signed index marks a non-positive ORDER BY ordinal.
+		if (has_unknown_column_count && index < NumericLimits<int64_t>::Maximum()) {
+			return make_uniq<BoundConstantExpression>(Value(LogicalType::INTEGER));
+		}
 		throw BinderException(*expr, "ORDER term out of range - should be between 1 and %lld", column_count);
 	}
 	Identifier alias;
@@ -330,7 +335,7 @@ static unique_ptr<Expression> FinalizeBindOrderExpression(unique_ptr<Expression>
 		// index
 		auto index = UBigIntValue::Get(constant.GetValue());
 		return CreateOrderExpression(std::move(expr), names, sql_types, table_index, bind_state.GetFinalIndex(index),
-		                             sql_types.size());
+		                             sql_types.size(), bind_state.has_unknown_column_count);
 	}
 	case LogicalTypeId::VARCHAR: {
 		// ORDER BY ALL
@@ -355,7 +360,8 @@ static unique_ptr<Expression> FinalizeBindOrderExpression(unique_ptr<Expression>
 			column = bind_state.GetFinalIndex(index);
 			column_count = sql_types.size();
 		}
-		auto result = CreateOrderExpression(std::move(expr), names, sql_types, table_index, column, column_count);
+		auto result = CreateOrderExpression(std::move(expr), names, sql_types, table_index, column, column_count,
+		                                    bind_state.has_unknown_column_count && collation.empty());
 		if (!collation.empty()) {
 			if (sql_types[column].id() != LogicalTypeId::VARCHAR || sql_types[column].IsJSONType()) {
 				// a COLLATE expression (bind_collate_expression) rejects the JSON alias of VARCHAR the same way
@@ -499,12 +505,13 @@ BoundStatement Binder::BindNode(SelectNode &statement) {
 	return BindSelectNode(statement, std::move(from_table));
 }
 
-void Binder::BindWhereStarExpression(unique_ptr<ParsedExpression> &expr) {
+void Binder::BindWhereStarExpression(unique_ptr<ParsedExpression> &expr,
+                                     optional_ptr<const std::function<void()>> collect_dependency) {
 	// expand any expressions in the upper AND recursively
 	if (expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
 		auto &conj = expr->Cast<ConjunctionExpression>();
 		for (auto &child : conj.GetChildrenMutable()) {
-			BindWhereStarExpression(child);
+			BindWhereStarExpression(child, collect_dependency);
 		}
 		return;
 	}
@@ -516,7 +523,13 @@ void Binder::BindWhereStarExpression(unique_ptr<ParsedExpression> &expr) {
 	}
 	// expand the stars for this expression
 	vector<unique_ptr<ParsedExpression>> new_conditions;
-	ExpandStarExpression(std::move(expr), new_conditions);
+	const star_dependency_callback_t capture_dependency = [&](unique_ptr<ParsedExpression> dependency) {
+		D_ASSERT(!expr);
+		expr = std::move(dependency);
+		(*collect_dependency)();
+		expr.reset();
+	};
+	ExpandStarExpression(std::move(expr), new_conditions, collect_dependency ? &capture_dependency : nullptr);
 	if (new_conditions.empty()) {
 		throw ParserException("COLUMNS expansion resulted in empty set of columns");
 	}
@@ -531,20 +544,49 @@ void Binder::BindWhereStarExpression(unique_ptr<ParsedExpression> &expr) {
 }
 
 void Binder::NormalizeFilterStarExpression(ParsedExpression &expr) {
+	const auto mode = GetBindingMode();
+	if (mode != BindingMode::EXTRACT_NAMES && mode != BindingMode::EXTRACT_QUALIFIED_NAMES) {
+		NormalizeFilterStarExpression(expr, nullptr);
+		return;
+	}
+
+	vector<unique_ptr<ParsedExpression>> dependencies;
+	// Capture the surrounding expression so a macro can discard the filter during substitution.
+	const std::function<void()> capture_dependency = [&] {
+		dependencies.push_back(expr.Copy());
+	};
+	NormalizeFilterStarExpression(expr, &capture_dependency);
+	const std::function<void()> ignore_filter_dependency = [] {
+	};
+	const star_dependency_callback_t ignore_star_dependency = [](unique_ptr<ParsedExpression>) {
+	};
+	for (auto &dependency : dependencies) {
+		// Finish normalization in the copy without collecting replacements from its other stars.
+		NormalizeFilterStarExpression(*dependency, &ignore_filter_dependency);
+		vector<unique_ptr<ParsedExpression>> expanded;
+		ExpandStarExpression(std::move(dependency), expanded, &ignore_star_dependency);
+		for (auto &entry : expanded) {
+			ExpressionBinder::BindForTableNames(*this, std::move(entry));
+		}
+	}
+}
+
+void Binder::NormalizeFilterStarExpression(ParsedExpression &expr,
+                                           optional_ptr<const std::function<void()>> collect_dependency) {
 	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
 		auto &function = expr.Cast<FunctionExpression>();
 		if (function.Filter()) {
-			BindWhereStarExpression(function.FilterMutable());
+			BindWhereStarExpression(function.FilterMutable(), collect_dependency);
 		}
 	} else if (expr.GetExpressionClass() == ExpressionClass::WINDOW) {
 		auto &window = expr.Cast<WindowExpression>();
 		if (window.Filter()) {
-			BindWhereStarExpression(window.FilterMutable());
+			BindWhereStarExpression(window.FilterMutable(), collect_dependency);
 		}
 	}
 
-	ParsedExpressionIterator::EnumerateChildren(expr,
-	                                            [&](ParsedExpression &child) { NormalizeFilterStarExpression(child); });
+	ParsedExpressionIterator::EnumerateChildren(
+	    expr, [&](ParsedExpression &child) { NormalizeFilterStarExpression(child, collect_dependency); });
 }
 
 void Binder::NormalizeFilterStarExpressions(SelectNode &statement) {
@@ -620,7 +662,7 @@ BoundStatement Binder::BindSelectNode(SelectNode &statement, BoundStatement from
 
 	// visit the select list and expand any "*" statements
 	vector<unique_ptr<ParsedExpression>> new_select_list;
-	ExpandStarExpressions(statement.select_list, new_select_list);
+	auto has_unknown_column_count = ExpandStarExpressions(statement.select_list, new_select_list);
 
 	if (new_select_list.empty()) {
 		throw BinderException("SELECT list is empty after resolving * expressions!");
@@ -628,6 +670,7 @@ BoundStatement Binder::BindSelectNode(SelectNode &statement, BoundStatement from
 	statement.select_list = std::move(new_select_list);
 
 	auto &bind_state = result.bind_state;
+	bind_state.has_unknown_column_count = has_unknown_column_count;
 	for (idx_t i = 0; i < statement.select_list.size(); i++) {
 		auto &expr = statement.select_list[i];
 		result.names.emplace_back(GetExpressionName(*expr));
@@ -971,6 +1014,7 @@ BoundStatement Binder::BindSelectNode(SelectNode &statement, BoundStatement from
 		result_statement.extra_info.original_expression_columns.push_back(result.bind_state.GetFinalIndex(i));
 	}
 	result_statement.extra_info.original_expressions = std::move(result.bind_state.original_expressions);
+	result_statement.has_unknown_column_count = has_unknown_column_count;
 	return result_statement;
 }
 
