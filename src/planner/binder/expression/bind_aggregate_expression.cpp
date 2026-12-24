@@ -122,6 +122,27 @@ static void NegatePercentileFractions(ClientContext &context, unique_ptr<Express
 	}
 }
 
+bool BaseSelectBinder::ForwardsProvisionalType(const CatalogEntry &entry, const LogicalType &declared_type,
+                                               bool provisional_value) {
+	if (!provisional_value || !entry.internal) {
+		return false;
+	}
+	if (!declared_type.IsComplete()) {
+		return true;
+	}
+	if (entry.type != CatalogType::AGGREGATE_FUNCTION_ENTRY) {
+		return false;
+	}
+	// Completing the input schema can select another overload with a different result type.
+	auto &function = entry.Cast<AggregateFunctionCatalogEntry>();
+	for (auto &overload : function.functions.functions) {
+		if (overload->GetReturnType() != declared_type) {
+			return true;
+		}
+	}
+	return false;
+}
+
 BindResult BaseSelectBinder::BindAggregate(const FunctionExpression &aggr, AggregateFunctionCatalogEntry &func,
                                            idx_t depth) {
 	unique_ptr<Expression> presence;
@@ -317,7 +338,8 @@ BindResult BaseSelectBinder::BindAggregate(const FunctionExpression &aggr, Aggre
 		                      "results");
 	}
 
-	// Bind the function
+	// Function binding can insert implicit casts around the value argument.
+	const bool provisional_value = !arguments.empty() && arguments.front().second->HasProvisionalType();
 	FunctionBinder function_binder(binder);
 	auto aggregate =
 	    function_binder.BindAggregateFunction(func, std::move(arguments), error, std::move(bound_filter),
@@ -347,6 +369,10 @@ BindResult BaseSelectBinder::BindAggregate(const FunctionExpression &aggr, Aggre
 		aggregate = ExportAggregateFunction::Bind(std::move(aggregate));
 	}
 
+	// Capture this call's certainty before deduplicating equal typed NULL arguments.
+	const bool provisional =
+	    !aggr.ExportState() &&
+	    ForwardsProvisionalType(func, aggregate->Function().GetDefinition()->GetReturnType(), provisional_value);
 	// check for all the aggregates if this aggregate already exists
 	ProjectionIndex aggr_index;
 	auto entry = node.aggregate_map.find(*aggregate);
@@ -365,7 +391,7 @@ BindResult BaseSelectBinder::BindAggregate(const FunctionExpression &aggr, Aggre
 	auto colref = make_uniq<BoundColumnRefExpression>(
 	    !aggr.HasAlias() ? Identifier(bound_aggr.ToString()) : aggr.GetAlias(), bound_aggr.GetReturnType(),
 	    ColumnBinding(node.aggregate_index, aggr_index), depth);
-	// move the aggregate expression into the set of bound aggregates
+	colref->SetProvisionalType(provisional);
 	return BindResult(std::move(colref));
 }
 } // namespace duckdb
