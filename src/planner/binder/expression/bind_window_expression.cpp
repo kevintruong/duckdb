@@ -270,7 +270,8 @@ BindResult BaseSelectBinder::BindWindowExpression(const WindowExpression &window
 		}
 	}
 
-	//  Determine the function type.
+	// Capture the value type before aggregate or window binding inserts casts.
+	const bool provisional_value = !arguments.empty() && arguments.front().second->HasProvisionalType();
 	LogicalType sql_type;
 	unique_ptr<BoundAggregateFunction> aggregate;
 	unique_ptr<BoundWindowFunction> window_func;
@@ -476,9 +477,14 @@ BindResult BaseSelectBinder::BindWindowExpression(const WindowExpression &window
 
 	// move the WINDOW expression into the set of bound windows
 	auto &window_type = result->GetReturnType();
+	const auto &declared_type = result->AggregateFunction()
+	                                ? result->AggregateFunction()->GetDefinition()->GetReturnType()
+	                                : result->WindowFunction()->GetDefinition()->GetReturnType();
+	const bool provisional = ForwardsProvisionalType(*entry, declared_type, provisional_value);
 	auto window_idx = ColumnBinding::PushExpression(node.windows, std::move(result));
 	auto colref = make_uniq<BoundColumnRefExpression>(std::move(name), window_type,
 	                                                  ColumnBinding(node.window_index, window_idx), depth);
+	colref->SetProvisionalType(provisional);
 	return BindResult(std::move(colref));
 }
 

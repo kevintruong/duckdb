@@ -469,6 +469,7 @@ public:
 	void AddTableName(string table_name);
 	void AddReplacementScan(const Identifier &table_name, unique_ptr<TableRef> replacement);
 	const unordered_set<string> &GetTableNames();
+	static TableColumn MergeActionColumn();
 	identifier_map_t<unique_ptr<TableRef>> &GetReplacementScans();
 	CatalogEntryRetriever &EntryRetriever() {
 		return entry_retriever;
@@ -710,7 +711,7 @@ private:
 	unique_ptr<LogicalOperator> CreatePlan(BoundSetOperationNode &node);
 	unique_ptr<LogicalOperator> CreatePlan(BoundQueryNode &node);
 
-	void BuildUnionByNameInfo(BoundSetOperationNode &result);
+	void BuildUnionByNameInfo(BoundSetOperationNode &result, FixedColumnRanges &ranges);
 
 	BoundStatement BindJoin(Binder &parent, TableRef &ref);
 	BoundStatement Bind(BaseTableRef &ref);
@@ -784,7 +785,7 @@ private:
 	                                                       const vector<LogicalType> &target_types,
 	                                                       unique_ptr<LogicalOperator> op);
 	static void CheckSetOperationColumnCount(const BoundStatement &left, const BoundStatement &right);
-	bool BindPositionalSetOpTypes(BoundSetOperationNode &result);
+	bool BindPositionalSetOpTypes(BoundSetOperationNode &result, FixedColumnRanges &ranges);
 	unique_ptr<LogicalOperator> PlanSetOperationChild(BoundStatement &child, const vector<LogicalType> &target_types,
 	                                                  bool use_placeholder);
 
@@ -796,10 +797,14 @@ private:
 	                                  const Identifier &column_name, const string &join_side);
 
 	bool ExpandStarExpressions(vector<unique_ptr<ParsedExpression>> &select_list,
-	                           vector<unique_ptr<ParsedExpression>> &new_select_list);
+	                           vector<unique_ptr<ParsedExpression>> &new_select_list,
+	                           optional_ptr<vector<idx_t>> unknown_output_names = nullptr,
+	                           optional_ptr<FixedColumnRanges> fixed_column_ranges = nullptr);
 	using star_dependency_callback_t = std::function<void(unique_ptr<ParsedExpression>)>;
 	bool ExpandStarExpression(unique_ptr<ParsedExpression> expr, vector<unique_ptr<ParsedExpression>> &new_select_list,
-	                          optional_ptr<const star_dependency_callback_t> collect_dependency = nullptr);
+	                          optional_ptr<const star_dependency_callback_t> collect_dependency = nullptr,
+	                          optional_ptr<vector<idx_t>> unknown_output_names = nullptr,
+	                          optional_ptr<FixedColumnRanges> fixed_column_ranges = nullptr);
 	StarExpressionType FindStarExpression(unique_ptr<ParsedExpression> &expr, StarExpression **star, bool is_root,
 	                                      bool in_columns);
 	void ReplaceUnpackedStarExpression(unique_ptr<ParsedExpression> &expr,

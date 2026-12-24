@@ -62,23 +62,24 @@ BoundStatement Binder::BindDMLTableNames(QueryNode &node) {
 	// DML targets are names even if the table does not exist or a CTE shadows it.
 	// Read inputs and expressions still need the enclosing binder for CTEs, views and macros.
 	auto reads = CreateBinder(context, *this);
-	QualifiedName target_name;
+	optional_ptr<TableCatalogEntry> target_table;
 	Identifier target_alias;
 	SelectNode returning;
+	// Retain plans while the DML expression bindings use their metadata.
+	vector<BoundStatement> bound_tables;
 	auto bind_target = [&](const QualifiedName &name, const Identifier &alias) {
 		AddTableName(GetBindingMode() == BindingMode::EXTRACT_QUALIFIED_NAMES ? name.ToString()
 		                                                                      : name.Name().GetIdentifierName());
-		target_name = name;
 		target_alias = alias.empty() ? name.Name() : alias;
-		reads->BindDummyTableForNames(target_alias);
+		target_table = LookupDMLTargetForNames(entry_retriever, name);
+		bound_tables.push_back(target_table ? reads->BindTableMetadataForNames(*target_table, target_alias)
+		                                    : reads->BindDummyTableForNames(target_alias));
 	};
 	auto bind_table_target = [&](TableRef &target) {
 		bind_target(target.Cast<BaseTableRef>().GetQualifiedName(), target.alias);
 	};
-	// Some source bindings reference column IDs owned by their scan. Retain those plans while binding expressions.
-	vector<BoundStatement> sources;
 	auto bind_source = [&](TableRef &source) {
-		sources.push_back(reads->Bind(source));
+		bound_tables.push_back(reads->Bind(source));
 	};
 	auto bind_expression = [&](unique_ptr<ParsedExpression> &expression) {
 		if (expression && expression->GetExpressionType() != ExpressionType::VALUE_DEFAULT) {
@@ -118,6 +119,12 @@ BoundStatement Binder::BindDMLTableNames(QueryNode &node) {
 		}
 		if (insert.on_conflict_info) {
 			bind_expression(insert.on_conflict_info->condition);
+			if (insert.on_conflict_info->set_info) {
+				const Identifier excluded("excluded");
+				bound_tables.push_back(target_table ? reads->BindTableMetadataForNames(*target_table, excluded)
+				                                    : reads->BindDummyTableForNames(excluded));
+				reads->bind_context.GetBindingsList().back()->requires_qualification = true;
+			}
 			bind_set(insert.on_conflict_info->set_info);
 		}
 		returning.select_list = std::move(insert.returning_list);
@@ -146,15 +153,50 @@ BoundStatement Binder::BindDMLTableNames(QueryNode &node) {
 	case QueryNodeType::MERGE_QUERY_NODE: {
 		auto &merge = node.Cast<MergeQueryNode>();
 		bind_table_target(*merge.target);
-		bind_source(*merge.source);
-		bind_expression(merge.join_condition);
-		for (auto &group : merge.actions) {
-			for (auto &action : group.second) {
+		auto source = CreateBinder(context, *this);
+		bound_tables.push_back(source->Bind(*merge.source));
+		auto bind_actions = [&](MergeActionCondition condition) {
+			auto group = merge.actions.find(condition);
+			if (group == merge.actions.end()) {
+				return;
+			}
+			for (auto &action : group->second) {
 				bind_expression(action->condition);
 				bind_set(action->update_info);
 				bind_expressions(action->expressions);
 			}
+		};
+
+		// Unmatched actions can only reference the side that exists.
+		bind_actions(MergeActionCondition::WHEN_NOT_MATCHED_BY_SOURCE);
+		auto target = std::move(reads);
+		reads = source;
+		bind_actions(MergeActionCondition::WHEN_NOT_MATCHED_BY_TARGET);
+
+		// Reuse both bindings for the join and matched actions.
+		reads = std::move(target);
+		for (auto &column : merge.using_columns) {
+			auto left = source->bind_context.GetMatchingBindings(column);
+			auto right = reads->bind_context.GetMatchingBindings(column);
+			if (left.empty() || right.size() != 1 || reads->bind_context.GetUsingBinding(column)) {
+				continue;
+			}
+			auto &source_alias = left.front().get().GetBindingAlias();
+			auto source_key =
+			    source_alias.IsSet() ? source->bind_context.GetUsingBinding(column, source_alias) : nullptr;
+			if (left.size() > 1 && (!source_key || source_key->bindings.size() != left.size())) {
+				continue;
+			}
+			auto &source_binding = source_key ? source_key->primary_binding : source_alias;
+			auto &target_binding = right.front().get().GetBindingAlias();
+			auto key =
+			    make_uniq<UsingColumnSet>(merge.GetJoinType(), source_binding, target_binding, source_key, nullptr);
+			reads->bind_context.TransferUsingBinding(source->bind_context, source_key, *key, column);
+			AddUsingBindingSet(std::move(key));
 		}
+		reads->bind_context.AddContext(std::move(source->bind_context));
+		bind_expression(merge.join_condition);
+		bind_actions(MergeActionCondition::WHEN_MATCHED);
 		returning.select_list = std::move(merge.returning_list);
 		break;
 	}
@@ -162,9 +204,8 @@ BoundStatement Binder::BindDMLTableNames(QueryNode &node) {
 		throw InternalException("Expected a DML query node during table name extraction");
 	}
 
-	auto table = LookupDMLTargetForNames(entry_retriever, target_name);
-	if (table) {
-		BindTriggerTableNames(node, *table);
+	if (target_table) {
+		BindTriggerTableNames(node, *target_table);
 	}
 
 	// A writable CTE exposes RETURNING columns, including target-only wildcard expansion.
@@ -176,8 +217,12 @@ BoundStatement Binder::BindDMLTableNames(QueryNode &node) {
 		EmptyTableRef from;
 		return BindSelectNode(returning, Bind(from));
 	}
-	if (table) {
-		return BindSelectNode(returning, BindTableMetadataForNames(*table, target_alias));
+	if (target_table) {
+		auto target = BindTableMetadataForNames(*target_table, target_alias);
+		if (node.type == QueryNodeType::MERGE_QUERY_NODE) {
+			bind_context.GetBindingsList().back()->has_merge_action = true;
+		}
+		return BindSelectNode(returning, std::move(target));
 	}
 	return BindSelectNode(returning, BindDummyTableForNames(target_alias));
 }
