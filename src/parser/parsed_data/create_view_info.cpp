@@ -63,7 +63,8 @@ void CreateViewInfo::RestoreQuantifiedCatalogDefinition(Deserializer &deserializ
 			return matches_names(names.empty()) || (!names.empty() && matches_names(true));
 		};
 		// Earlier definitions lowered subqueries in expanded projections but left repeated keys portable.
-		if (matches(SelectNode::LowerViewNames) || matches(LowerViewNamesWithoutSubqueryKeys)) {
+		if (matches(SelectNode::LowerViewNames) || matches(LowerSharedViewNames) ||
+		    matches(LowerViewNamesWithoutSubqueryKeys)) {
 			query = std::move(stored_query);
 			aliases = std::move(stored_aliases);
 		}

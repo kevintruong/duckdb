@@ -16,6 +16,7 @@ namespace duckdb {
 class QueryNode;
 
 //! Reconstruct the earlier view body for companion verification only.
+void LowerSharedViewNames(QueryNode &query, bool output_names_used);
 void LowerViewNamesWithoutSubqueryKeys(QueryNode &query, bool output_names_used);
 
 template <class T>
