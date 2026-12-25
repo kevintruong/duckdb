@@ -65,3 +65,44 @@ TEST_CASE("ClientContext::RegisterFunction merges with the function under the wh
 	REQUIRE(CHECK_COLUMN(result, 0, {1}));
 	REQUIRE(CHECK_COLUMN(result, 1, {1}));
 }
+
+TEST_CASE("Lambda binding follows registered scalar function signatures", "[api]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	REQUIRE_NO_FAIL(con.Query("SELECT list_transform([4], lambda x: x + 1)"));
+	auto &system_catalog = Catalog::GetSystemCatalog(*db.instance);
+	auto data = CatalogTransaction::GetSystemTransaction(*db.instance);
+	CreateSchemaInfo schema;
+	schema.SetQualifiedName(QualifiedName(Identifier("system"), Identifier("lambda_probe"), Identifier()));
+	schema.internal = true;
+	system_catalog.CreateSchema(data, schema);
+
+	auto copy_function = [&](const Identifier &source) {
+		INFO(source.GetIdentifierName());
+		con.BeginTransaction();
+		auto entry = Catalog::GetEntry<ScalarFunctionCatalogEntry>(*con.context, source, OnEntryNotFound::RETURN_NULL);
+		REQUIRE(entry);
+		auto function = *entry->functions.functions.front();
+		con.Rollback();
+		return function;
+	};
+	auto register_function = [&](ScalarFunction function, const QualifiedName &target) {
+		function.name = target.Name();
+		CreateScalarFunctionInfo info(std::move(function));
+		info.SetQualifiedName(target);
+		REQUIRE_NOTHROW(con.context->RegisterFunction(info));
+	};
+
+	register_function(copy_function(Identifier("invoke")),
+	                  QualifiedName(Identifier("system"), Identifier::DefaultSchema(), Identifier("signature_invoke")));
+	register_function(copy_function(Identifier("list_transform")),
+	                  QualifiedName(Identifier("system"), Identifier("lambda_probe"), Identifier("invoke")));
+
+	for (const auto &sql : {"SELECT signature_invoke(lambda x: x + 1, 4)",
+	                        "SELECT system.lambda_probe.invoke([4], lambda x: x + 1)[1]"}) {
+		INFO(sql);
+		auto result = con.Query(sql);
+		REQUIRE_NO_FAIL(*result);
+		REQUIRE(CHECK_COLUMN(result, 0, {5}));
+	}
+}
