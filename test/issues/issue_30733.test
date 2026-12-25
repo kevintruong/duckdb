@@ -1,0 +1,19 @@
+# name: test/issues/issue_30733.test
+# description: Left merge join with fixed array payload and an empty predicate selection
+# group: [issues]
+
+statement ok
+CREATE TABLE a AS SELECT i FROM range(20) r(i);
+
+statement ok
+CREATE TABLE b AS SELECT i, [{'x': i}, {'x': i + 1}]::STRUCT(x BIGINT)[2] AS s FROM range(5) r(i);
+
+query II
+SELECT count(*), count(b.s) FROM a LEFT JOIN b ON a.i >= b.i AND a.i * b.i = 37;
+----
+20	0
+
+query II
+SELECT count(*), count(b.s) FROM a LEFT JOIN b ON a.i >= b.i AND a.i * b.i = 12;
+----
+20	3
