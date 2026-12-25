@@ -230,11 +230,9 @@ static void CollectResolvableColumns(ColumnQualifier &qualifier, const ParsedExp
 		optional_idx lambda_index;
 		if (entry && entry->type == CatalogType::SCALAR_FUNCTION_ENTRY) {
 			auto &scalar = entry->Cast<ScalarFunctionCatalogEntry>();
-			if (scalar.functions.functions.front()->GetBindLambdaCallback()) {
-				const idx_t slot = ExpressionBinder::GetLambdaArgumentIndex(scalar.name);
-				if (slot >= lookup.GetArguments().size()) {
-					lambda_index = slot - lookup.GetArguments().size();
-				}
+			auto slot = ExpressionBinder::GetLambdaArgumentIndex(scalar);
+			if (slot.IsValid() && slot.GetIndex() >= lookup.GetArguments().size()) {
+				lambda_index = slot.GetIndex() - lookup.GetArguments().size();
 			}
 		}
 		// Macro arguments retain existing ownership handling; selected bodies are not inspected here.
