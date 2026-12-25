@@ -13,6 +13,10 @@
 #include "duckdb/common/serializer/memory_stream.hpp"
 
 namespace duckdb {
+class QueryNode;
+
+//! Reconstruct the earlier view body for companion verification only.
+void LowerViewNamesWithoutSubqueryKeys(QueryNode &query, bool output_names_used);
 
 template <class T>
 unique_ptr<T> LowerCatalogDefinition(const T &definition, const SerializationOptions &options) {

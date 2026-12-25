@@ -370,6 +370,82 @@ SELECT column_name FROM (DESCRIBE SELECT * FROM json_execute_serialized_sql(repl
 ----
 (greatest(t.i) + (SELECT CAST((1 = ANY(SELECT unnest(CAST(NULL AS INTEGER[])))) AS INTEGER)))
 
+# A repeated key must use the same encoding as the expanded projection, including scalar subqueries.
+# Ignore the marker to check the keys seen by older readers.
+statement ok
+SET VARIABLE subquery_group_key = json_serialize_sql(
+    'SELECT greatest(*COLUMNS(''i'')) + (SELECT (1 = ANY(NULL::INT[]))::INT)
+    FROM (VALUES (1)) t(i)
+    GROUP BY greatest(i) + (SELECT (1 = ANY(NULL::INT[]))::INT)')
+
+query I
+SELECT * FROM json_execute_serialized_sql(getvariable('subquery_group_key'))
+----
+NULL
+
+query I
+SELECT * FROM json_execute_serialized_sql(replace(getvariable('subquery_group_key')::VARCHAR,
+    '"list_syntax_v1":true', '"list_syntax_v1":false')::JSON)
+----
+1
+
+statement ok
+SET VARIABLE subquery_set_order_key = json_serialize_sql(
+    'SELECT greatest(*COLUMNS(*)) + (SELECT (1 = ANY(NULL::INT[]))::INT)
+    FROM (VALUES (5, 6)) t(i, j)
+    UNION ALL SELECT greatest(*COLUMNS(*)) + (SELECT (1 = ANY(NULL::INT[]))::INT)
+    FROM (VALUES (5, 6)) t(i, j)
+    ORDER BY greatest(t.i, t.j) + (SELECT (1 = ANY(NULL::INT[]))::INT)')
+
+query I
+SELECT * FROM json_execute_serialized_sql(getvariable('subquery_set_order_key'))
+----
+NULL
+NULL
+
+query I
+SELECT * FROM json_execute_serialized_sql(replace(getvariable('subquery_set_order_key')::VARCHAR,
+    '"list_syntax_v1":true', '"list_syntax_v1":false')::JSON)
+----
+6
+6
+
+statement ok
+SET VARIABLE subquery_distinct_key = json_serialize_sql(
+    'SELECT DISTINCT ON (greatest(i) + (SELECT (1 = ANY(xs))::INT))
+        greatest(*COLUMNS(''i'')) + (SELECT (1 = ANY(xs))::INT)
+    FROM (VALUES (1, NULL::INT[]), (1, []::INT[])) t(i, xs)')
+
+query I
+SELECT * FROM json_execute_serialized_sql(replace(getvariable('subquery_distinct_key')::VARCHAR,
+    '"list_syntax_v1":true', '"list_syntax_v1":false')::JSON)
+----
+1
+
+statement ok
+SET VARIABLE subquery_order_key = json_serialize_sql(
+    'SELECT greatest(*COLUMNS(''i'')) + (SELECT (1 = ANY(xs))::INT)
+    FROM (VALUES (1, NULL::INT[]), (1, [1])) t(i, xs)
+    ORDER BY greatest(i) + (SELECT (1 = ANY(xs))::INT) NULLS LAST')
+
+query I
+SELECT * FROM json_execute_serialized_sql(replace(getvariable('subquery_order_key')::VARCHAR,
+    '"list_syntax_v1":true', '"list_syntax_v1":false')::JSON)
+----
+1
+2
+
+statement ok
+SET VARIABLE independent_subquery_key = json_serialize_sql(
+    'SELECT greatest(*COLUMNS(''i'')) + (SELECT (1 = ANY(xs))::INT), (SELECT (2 = ANY(xs))::INT) AS other
+    FROM (VALUES (1, NULL::INT[])) t(i, xs)')
+
+query II
+SELECT * FROM json_execute_serialized_sql(replace(getvariable('independent_subquery_key')::VARCHAR,
+    '"list_syntax_v1":true', '"list_syntax_v1":false')::JSON)
+----
+1	NULL
+
 # Unrelated list operands keep portable NULL semantics in a set operation.
 statement ok
 SET VARIABLE mixed_order = json_serialize_sql(

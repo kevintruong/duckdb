@@ -1,5 +1,6 @@
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/quantified_list_json.hpp"
+#include "duckdb/parser/parsed_data/quantified_catalog.hpp"
 #include "duckdb/parser/query_node/set_operation_node.hpp"
 #include "duckdb/common/reference_map.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
@@ -185,14 +186,25 @@ static void CollectSetOperation(QueryNode &node, reference_set_t<QueryNode> &roo
 
 namespace {
 
+enum class ExpandedNameEncoding : uint8_t { JSON, VIEW, VIEW_WITHOUT_SUBQUERY_KEYS };
+
 // COLUMNS expands the comparison's left side. The list belongs to a separate UNNEST scope.
 struct ExpandedListNames {
+	explicit ExpandedListNames(bool match_subqueries_p) : match_subqueries(match_subqueries_p) {
+	}
+
+	bool match_subqueries;
 	identifier_set_t unqualified;
 	vector<unique_ptr<ParsedExpression>> operands;
 	parsed_expression_set_t lists;
-	reference_set_t<unique_ptr<ParsedExpression>> projections;
+	parsed_expression_set_t subqueries;
+	reference_set_t<unique_ptr<ParsedExpression>> to_lower;
 
 	void Collect(const ParsedExpression &expr, bool needs_name) {
+		if (match_subqueries && needs_name && expr.GetExpressionClass() == ExpressionClass::SUBQUERY &&
+		    ContainsListQuantifier(expr)) {
+			subqueries.insert(expr);
+		}
 		if (expr.GetExpressionType() == ExpressionType::LIST_QUANTIFIER) {
 			auto &list = expr.Cast<OperatorExpression>().GetQuantifiedComparison().Right();
 			if (needs_name) {
@@ -220,6 +232,9 @@ struct ExpandedListNames {
 	}
 
 	bool Matches(const ParsedExpression &expr) const {
+		if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			return subqueries.count(expr) != 0;
+		}
 		if (expr.GetExpressionType() != ExpressionType::LIST_QUANTIFIER) {
 			return false;
 		}
@@ -232,22 +247,25 @@ struct ExpandedListNames {
 		return lists.count(*key);
 	}
 
-	void Lower(unique_ptr<ParsedExpression> &expr, bool mark_list_syntax) const {
-		if (projections.count(expr) || Matches(*expr)) {
-			LowerQuantifiersForName(expr, mark_list_syntax);
+	void FindMatches(unique_ptr<ParsedExpression> &expr) {
+		if (to_lower.count(expr)) {
+			return;
+		}
+		if (Matches(*expr)) {
+			to_lower.insert(expr);
 			return;
 		}
 		for (auto &child : ParsedExpressionIterator::ChildrenInScopeMutable(*expr)) {
-			Lower(child, mark_list_syntax);
+			FindMatches(child);
 		}
 	}
 };
 
 } // namespace
 
-static void LowerExpandedNames(const reference_set_t<QueryNode> &roots, bool mark_list_syntax) {
+static void LowerExpandedNames(const reference_set_t<QueryNode> &roots, ExpandedNameEncoding encoding) {
 	for (auto &root : roots) {
-		ExpandedListNames names;
+		ExpandedListNames names(encoding != ExpandedNameEncoding::VIEW_WITHOUT_SUBQUERY_KEYS);
 		vector<reference<QueryNode>> nodes {root};
 		for (idx_t i = 0; i < nodes.size(); i++) {
 			auto &node = nodes[i].get();
@@ -258,27 +276,31 @@ static void LowerExpandedNames(const reference_set_t<QueryNode> &roots, bool mar
 			} else if (node.type == QueryNodeType::SELECT_NODE) {
 				for (auto &expr : node.Cast<SelectNode>().select_list) {
 					if (NeedsExpandedName(*expr)) {
-						names.projections.insert(expr);
+						names.to_lower.insert(expr);
 					}
 				}
 			}
 			ParsedExpressionIterator::EnumerateExpressionsInScope(node, [&](unique_ptr<ParsedExpression> &expr) {
-				names.Collect(*expr, names.projections.count(expr) != 0);
+				names.Collect(*expr, names.to_lower.count(expr) != 0);
 			});
 		}
 		for (auto &list : names.operands) {
 			names.Normalize(*list);
 			names.lists.insert(*list);
 		}
-		// Apply the same encoding in every clause, leaving independent query blocks alone.
+		// Match whole subqueries before lowering changes the expressions used as keys.
 		for (auto &node : nodes) {
 			ParsedExpressionIterator::EnumerateExpressionsInScope(
-			    node, [&](unique_ptr<ParsedExpression> &expr) { names.Lower(expr, mark_list_syntax); });
+			    node, [&](unique_ptr<ParsedExpression> &expr) { names.FindMatches(expr); });
+		}
+		names.subqueries.clear();
+		for (auto &expr : names.to_lower) {
+			LowerQuantifiersForName(expr.get(), encoding == ExpandedNameEncoding::JSON);
 		}
 	}
 }
 
-void SelectNode::LowerViewNames(QueryNode &query, bool output_names_used) {
+static void LowerViewNameExpressions(QueryNode &query, bool output_names_used, ExpandedNameEncoding encoding) {
 	reference_set_t<QueryNode> roots;
 	ParsedExpressionIterator::EnumerateNamedSelects(
 	    query,
@@ -291,8 +313,16 @@ void SelectNode::LowerViewNames(QueryNode &query, bool output_names_used) {
 	if (!roots.empty()) {
 		ParsedExpressionIterator::EnumerateQueryNodes(query,
 		                                              [&](QueryNode &node) { CollectSetOperation(node, roots); });
-		LowerExpandedNames(roots, false);
+		LowerExpandedNames(roots, encoding);
 	}
+}
+
+void SelectNode::LowerViewNames(QueryNode &query, bool output_names_used) {
+	LowerViewNameExpressions(query, output_names_used, ExpandedNameEncoding::VIEW);
+}
+
+void LowerViewNamesWithoutSubqueryKeys(QueryNode &query, bool output_names_used) {
+	LowerViewNameExpressions(query, output_names_used, ExpandedNameEncoding::VIEW_WITHOUT_SUBQUERY_KEYS);
 }
 
 void QuantifiedListJson::Prepare(QueryNode &query) {
@@ -303,7 +333,7 @@ void QuantifiedListJson::Prepare(QueryNode &query) {
 		}
 		CollectSetOperation(node, roots);
 	});
-	LowerExpandedNames(roots, true);
+	LowerExpandedNames(roots, ExpandedNameEncoding::JSON);
 }
 
 static bool ReferencesMacroParameter(const ParsedExpression &expr, const identifier_set_t &parameters,

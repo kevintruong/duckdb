@@ -95,6 +95,22 @@ UNION ALL SELECT greatest(*COLUMNS(*)) = ANY([5]) FROM quantifier_db.source AS t
 ORDER BY greatest(t.i, t.j) = ANY([5])
 
 statement ok
+CREATE VIEW quantifier_db.subquery_grouped AS SELECT * FROM (
+    SELECT greatest(*COLUMNS('i')) + (SELECT (1 = ANY(NULL::INT[]))::INT)
+    FROM (VALUES (1)) t(i)
+    GROUP BY greatest(i) + (SELECT (1 = ANY(NULL::INT[]))::INT)
+) q
+
+statement ok
+CREATE VIEW quantifier_db.subquery_ordered AS SELECT * FROM (
+    SELECT greatest(*COLUMNS(*)) + (SELECT (1 = ANY(NULL::INT[]))::INT)
+    FROM (VALUES (5, 6)) t(i, j)
+    UNION ALL SELECT greatest(*COLUMNS(*)) + (SELECT (1 = ANY(NULL::INT[]))::INT)
+    FROM (VALUES (5, 6)) t(i, j)
+    ORDER BY greatest(t.i, t.j) + (SELECT (1 = ANY(NULL::INT[]))::INT)
+) q
+
+statement ok
 CHECKPOINT quantifier_db
 
 statement ok
@@ -102,6 +118,17 @@ DETACH quantifier_db
 
 statement ok
 ATTACH '{TEST_DIR}/quantified_list_catalog.db' AS quantifier_db
+
+query I
+SELECT * FROM quantifier_db.subquery_grouped
+----
+NULL
+
+query I
+SELECT * FROM quantifier_db.subquery_ordered
+----
+NULL
+NULL
 
 query T
 SELECT * FROM quantifier_db.ordered_set

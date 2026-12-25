@@ -191,28 +191,56 @@ TEST_CASE("View aliases cover positional set operation names in legacy storage",
 	CHECK_FALSE(keeps_quantifier("SELECT * FROM (" + grouped + ") q"));
 }
 
+static unique_ptr<CreateInfo> RoundtripViewWithRenamedTag(CreateInfo &info, const string &from, const string &to) {
+	REQUIRE(from.size() == to.size());
+	SerializationOptions options;
+	options.storage_compatibility = StorageCompatibility::FromString("v2.0.0");
+
+	// Hide the companion from the intermediate reader without changing the serialized field length.
+	MemoryStream stream;
+	BinarySerializer::Serialize(info, stream, options);
+	string bytes(const_char_ptr_cast(stream.GetData()), stream.GetPosition());
+	auto pos = bytes.find(from);
+	REQUIRE(pos != string::npos);
+	bytes.replace(pos, from.size(), to);
+	MemoryStream input(data_ptr_cast(bytes.data()), bytes.size());
+	return BinaryDeserializer::Deserialize<CreateInfo>(input);
+}
+
+TEST_CASE("Restore a quantified projection with a portable subquery key", "[serialization]") {
+	auto parser = Parser::GetBuiltinParser();
+	parser.ParseQuery("CREATE VIEW v AS SELECT greatest(*COLUMNS('i')) + (SELECT (1 = ANY(NULL::INT[]))::INT) "
+	                  "FROM (VALUES (1)) t(i) GROUP BY greatest(i) + (SELECT (1 = ANY(NULL::INT[]))::INT)");
+	auto &create = *parser.statements[0]->Cast<CreateStatement>().info;
+	const string tag = "duckdb.list_quantifier.v1";
+	const string hidden = "legacy.list_quantifier.v1";
+	auto legacy = RoundtripViewWithRenamedTag(create, tag, hidden);
+	auto &view = legacy->Cast<CreateViewInfo>();
+	// Reconstruct the earlier writer by serializing the original key without projection lowering.
+	auto &original = create.Cast<CreateViewInfo>().query->node->Cast<SelectNode>();
+	SerializationOptions options;
+	options.storage_compatibility = StorageCompatibility::FromString("v2.0.0");
+	MemoryStream stream;
+	BinarySerializer::Serialize(*original.groups.group_expressions[0], stream, options);
+	MemoryStream input(stream.GetData(), stream.GetPosition());
+	auto &key = view.query->node->Cast<SelectNode>().groups.group_expressions[0];
+	key = BinaryDeserializer::Deserialize<ParsedExpression>(input);
+	auto restored = RoundtripViewWithRenamedTag(view, hidden, tag);
+	CHECK(SelectNode::HasListQuantifier(*restored->Cast<CreateViewInfo>().query->node));
+
+	key = parser.ParseExpressionList("42")[0]->Copy();
+	auto stale = RoundtripViewWithRenamedTag(view, hidden, tag);
+	CHECK_FALSE(SelectNode::HasListQuantifier(*stale->Cast<CreateViewInfo>().query->node));
+}
+
 TEST_CASE("An older checkpoint can add names without invalidating a deferred view", "[serialization]") {
 	auto parser = Parser::GetBuiltinParser();
 	parser.ParseQuery("CREATE VIEW v WITH (DEFER_BINDING) AS "
 	                  "SELECT greatest(*COLUMNS(*)) = ANY(NULL::INT[]) FROM (VALUES (5, 6)) t(i, j)");
 	auto &create = *parser.statements[0]->Cast<CreateStatement>().info;
-	SerializationOptions options;
-	options.storage_compatibility = StorageCompatibility::FromString("v2.0.0");
-
-	// Hide the companion from the intermediate reader without changing the serialized field length.
-	auto roundtrip = [&](CreateInfo &info, const string &from, const string &to) {
-		MemoryStream stream;
-		BinarySerializer::Serialize(info, stream, options);
-		string bytes(const_char_ptr_cast(stream.GetData()), stream.GetPosition());
-		auto pos = bytes.find(from);
-		REQUIRE(pos != string::npos);
-		bytes.replace(pos, from.size(), to);
-		MemoryStream input(data_ptr_cast(bytes.data()), bytes.size());
-		return BinaryDeserializer::Deserialize<CreateInfo>(input);
-	};
 	const string tag = "duckdb.list_quantifier.v1";
 	const string hidden = "legacy.list_quantifier.v1";
-	auto legacy = roundtrip(create, tag, hidden);
+	auto legacy = RoundtripViewWithRenamedTag(create, tag, hidden);
 	auto &view = legacy->Cast<CreateViewInfo>();
 	REQUIRE_FALSE(SelectNode::HasListQuantifier(*view.query->node));
 	DuckDB db(nullptr);
@@ -222,7 +250,7 @@ TEST_CASE("An older checkpoint can add names without invalidating a deferred vie
 	view.names = bound->GetNames();
 	view.types = bound->GetTypes();
 	REQUIRE(view.names == vector<Identifier> {"(greatest(t.i, t.j) = ANY(SELECT unnest(CAST(NULL AS INTEGER[]))))"});
-	auto restored = roundtrip(view, hidden, tag);
+	auto restored = RoundtripViewWithRenamedTag(view, hidden, tag);
 	auto result = connection.Query(std::move(restored->Cast<CreateViewInfo>().query));
 	result->ThrowIfError();
 	CHECK(result->GetNames() == view.names);
@@ -232,7 +260,7 @@ TEST_CASE("An older checkpoint can add names without invalidating a deferred vie
 
 	// A tag retained alongside a different body must be ignored.
 	view.query->node->Cast<SelectNode>().select_list[0] = parser.ParseExpressionList("false")[0]->Copy();
-	auto stale = roundtrip(view, hidden, tag);
+	auto stale = RoundtripViewWithRenamedTag(view, hidden, tag);
 	CHECK_FALSE(SelectNode::HasListQuantifier(*stale->Cast<CreateViewInfo>().query->node));
 }
 
