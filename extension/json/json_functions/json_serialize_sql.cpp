@@ -1,6 +1,7 @@
 #include "duckdb/main/context.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/planner/bind_context.hpp"
+#include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/legacy_case.hpp"
 #include "duckdb/main/connection.hpp"
@@ -112,14 +113,17 @@ static unique_ptr<FunctionData> JsonSerializeBind(BindScalarFunctionInput &input
 	return make_uniq<JsonSerializeBindData>(skip_if_null, skip_if_empty, skip_if_default, format);
 }
 
-static yyjson_mut_val *SerializeJsonSelect(SelectStatement &select, yyjson_mut_doc *doc,
+static yyjson_mut_val *SerializeJsonSelect(ClientContext &context, SelectStatement &select, yyjson_mut_doc *doc,
                                            const JsonSerializeBindData &info, const StorageCompatibility &target) {
 	auto options = JsonSqlOptions(select, target);
 	JsonSerializer serializer(doc, info.skip_if_null, info.skip_if_empty, info.skip_if_default, options);
-	QuantifiedListJson context;
+	QuantifiedListJson json_context;
 	if (target.GetStorageVersionCompatibility() == StorageVersion::V2_0_0) {
-		QuantifiedListJson::Prepare(*select.node);
-		serializer.GetSerializationData().SetCustom(context);
+		QuantifiedListJson::Prepare(*select.node,
+		                            [&](const SelectNode &scope, const StarExpression &star, bool allow_catalog) {
+			                            return Binder::TryExpandColumnNames(context, scope, star, allow_catalog);
+		                            });
+		serializer.GetSerializationData().SetCustom(json_context);
 	}
 	select.Serialize(serializer);
 	auto statement = serializer.GetRootObject();
@@ -169,7 +173,8 @@ static void JsonSerializeFunction(DataChunk &args, ExpressionState &state, Vecto
 				}
 				auto &select = statement->Cast<SelectStatement>();
 
-				yyjson_mut_arr_append(statements_arr, SerializeJsonSelect(select, doc, info, target));
+				yyjson_mut_arr_append(statements_arr,
+				                      SerializeJsonSelect(state.GetClientContext(), select, doc, info, target));
 			}
 
 			yyjson_mut_obj_add_false(doc, result_obj, "error");

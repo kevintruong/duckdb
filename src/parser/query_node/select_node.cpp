@@ -3,6 +3,7 @@
 #include "duckdb/parser/parsed_data/quantified_catalog.hpp"
 #include "duckdb/parser/query_node/set_operation_node.hpp"
 #include "duckdb/common/reference_map.hpp"
+#include "duckdb/common/optional.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "re2/re2.h"
@@ -17,6 +18,7 @@
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/common/serializer/serializer.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
+#include "duckdb/parser/tableref/basetableref.hpp"
 
 namespace duckdb {
 
@@ -190,6 +192,30 @@ namespace {
 
 enum class ExpandedNameEncoding : uint8_t { JSON, VIEW, SHARED_VIEW, VIEW_WITHOUT_SUBQUERY_KEYS };
 
+struct ExpansionScope {
+	optional_ptr<const QuantifiedListJson::Resolver> resolve;
+	optional_ptr<const reference_set_t<const SelectNode>> shadowed;
+};
+
+struct ExpandedComparison {
+	const_reference<SubqueryExpression> comparison;
+	optional_ptr<const SelectNode> owner;
+	optional<vector<Identifier>> selected;
+
+	// The binder requires identical unpacked stars in one expression.
+	const vector<Identifier> &Resolve(const ParsedExpression &unpack, const ExpansionScope &scope) {
+		if (!selected) {
+			selected.emplace();
+			auto &children = unpack.Cast<OperatorExpression>().GetChildren();
+			if (scope.resolve && owner && children.size() == 1 && StarExpression::IsColumns(*children[0])) {
+				auto &star = children[0]->Cast<StarExpression>();
+				*selected = (*scope.resolve)(*owner, star, !scope.shadowed->count(*owner));
+			}
+		}
+		return *selected;
+	}
+};
+
 // A concrete key supplies the candidate expansion. Compare the rest of the input with normal AST equality.
 static bool GetColumnPattern(const ParsedExpression &unpack, unique_ptr<duckdb_re2::RE2> &pattern) {
 	auto &children = unpack.Cast<OperatorExpression>().GetChildren();
@@ -220,7 +246,8 @@ static const ParsedExpression &ArgumentExpression(const unique_ptr<ParsedExpress
 }
 
 template <class ARG>
-static bool ExpandKeyArguments(vector<ARG> &args, const vector<ARG> &key) {
+static bool ExpandKeyArguments(vector<ARG> &args, const vector<ARG> &key, const ExpansionScope &scope,
+                               ExpandedComparison &entry) {
 	idx_t unpacks = 0;
 	for (auto &arg : args) {
 		if (StarExpression::IsColumnsUnpacked(ArgumentExpression(arg))) {
@@ -245,7 +272,8 @@ static bool ExpandKeyArguments(vector<ARG> &args, const vector<ARG> &key) {
 			continue;
 		}
 		unique_ptr<duckdb_re2::RE2> pattern;
-		if (!GetColumnPattern(expr, pattern)) {
+		const auto &selected = entry.Resolve(expr, scope);
+		if (selected.empty() ? !GetColumnPattern(expr, pattern) : selected.size() != width) {
 			return false;
 		}
 		if (!first.IsValid()) {
@@ -254,6 +282,7 @@ static bool ExpandKeyArguments(vector<ARG> &args, const vector<ARG> &key) {
 		for (idx_t i = 0; i < width; i++) {
 			const ParsedExpression &column = ArgumentExpression(key[expanded.size()]);
 			if (column.GetExpressionClass() != ExpressionClass::COLUMN_REF ||
+			    (!selected.empty() && column.Cast<ColumnRefExpression>().GetColumnName() != selected[i]) ||
 			    (pattern && !duckdb_re2::RE2::PartialMatch(
 			                    column.Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName(), *pattern)) ||
 			    !column.Equals(ArgumentExpression(key[first.GetIndex() + i]))) {
@@ -266,20 +295,21 @@ static bool ExpandKeyArguments(vector<ARG> &args, const vector<ARG> &key) {
 	return true;
 }
 
-static bool ExpandComparisonInput(ParsedExpression &input, const ParsedExpression &key) {
+static bool ExpandComparisonInput(ParsedExpression &input, const ParsedExpression &key, const ExpansionScope &scope,
+                                  ExpandedComparison &entry) {
 	if (input.GetExpressionClass() != key.GetExpressionClass() ||
 	    input.GetExpressionType() != key.GetExpressionType()) {
 		return false;
 	}
 	if (input.GetExpressionClass() == ExpressionClass::FUNCTION) {
 		if (!ExpandKeyArguments(input.Cast<FunctionExpression>().GetArgumentsMutable(),
-		                        key.Cast<FunctionExpression>().GetArguments())) {
+		                        key.Cast<FunctionExpression>().GetArguments(), scope, entry)) {
 			return false;
 		}
 	} else if (input.GetExpressionClass() == ExpressionClass::OPERATOR &&
 	           input.GetExpressionType() != ExpressionType::LIST_QUANTIFIER) {
 		if (!ExpandKeyArguments(input.Cast<OperatorExpression>().GetChildrenMutable(),
-		                        key.Cast<OperatorExpression>().GetChildren())) {
+		                        key.Cast<OperatorExpression>().GetChildren(), scope, entry)) {
 			return false;
 		}
 	}
@@ -290,7 +320,7 @@ static bool ExpandComparisonInput(ParsedExpression &input, const ParsedExpressio
 	}
 	auto it = keys.begin();
 	for (auto &child : children) {
-		if (!ExpandComparisonInput(*child, *it)) {
+		if (!ExpandComparisonInput(*child, *it, scope, entry)) {
 			return false;
 		}
 		++it;
@@ -298,9 +328,10 @@ static bool ExpandComparisonInput(ParsedExpression &input, const ParsedExpressio
 	return true;
 }
 
-static bool MatchesExpandedInput(const ParsedExpression &input, const ParsedExpression &key) {
+static bool MatchesExpandedInput(const ParsedExpression &input, const ParsedExpression &key,
+                                 const ExpansionScope &scope, ExpandedComparison &entry) {
 	auto expanded = input.Copy();
-	return ExpandComparisonInput(*expanded, key) && expanded->Equals(key);
+	return ExpandComparisonInput(*expanded, key, scope, entry) && expanded->Equals(key);
 }
 
 // COLUMNS expands the comparison's left side. The list belongs to a separate UNNEST scope.
@@ -313,7 +344,9 @@ struct ExpandedListNames {
 	vector<unique_ptr<ParsedExpression>> operands;
 	parsed_expression_set_t lists;
 	parsed_expression_set_t subqueries;
-	vector<const_reference<SubqueryExpression>> expanded_comparisons;
+	vector<ExpandedComparison> expanded_comparisons;
+	ExpansionScope scope;
+	optional_ptr<const SelectNode> owner;
 	reference_set_t<unique_ptr<ParsedExpression>> to_lower;
 
 	void Collect(const ParsedExpression &expr, bool needs_name) {
@@ -323,7 +356,7 @@ struct ExpandedListNames {
 			auto &subquery = expr.Cast<SubqueryExpression>();
 			if (subquery.GetSubqueryType() == SubqueryType::ANY && subquery.GetChild() &&
 			    ContainsInScope(*subquery.GetChild(), StarExpression::IsColumnsUnpacked)) {
-				expanded_comparisons.emplace_back(subquery);
+				expanded_comparisons.push_back({subquery, owner, nullopt});
 			}
 		}
 		if (expr.GetExpressionType() == ExpressionType::LIST_QUANTIFIER) {
@@ -348,10 +381,10 @@ struct ExpandedListNames {
 		if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
 			auto &key = expr.Cast<SubqueryExpression>();
 			for (auto &entry : expanded_comparisons) {
-				auto &cmp = entry.get();
+				auto &cmp = entry.comparison.get();
 				if (key.GetSubqueryType() == SubqueryType::ANY && key.GetChild() &&
 				    cmp.GetComparisonType() == key.GetComparisonType() && cmp.Subquery()->Equals(*key.Subquery()) &&
-				    MatchesExpandedInput(*cmp.GetChild(), *key.GetChild())) {
+				    MatchesExpandedInput(*cmp.GetChild(), *key.GetChild(), scope, entry)) {
 					subqueries.insert(expr);
 					break;
 				}
@@ -403,16 +436,19 @@ struct ExpandedListNames {
 
 } // namespace
 
-static void LowerNameScope(QueryNode &root, ExpandedNameEncoding encoding, bool shared) {
+static void LowerNameScope(QueryNode &root, ExpandedNameEncoding encoding, bool shared, ExpansionScope scope) {
 	ExpandedListNames names(encoding != ExpandedNameEncoding::VIEW_WITHOUT_SUBQUERY_KEYS);
+	names.scope = scope;
 	vector<reference<QueryNode>> nodes {root};
 	for (idx_t i = 0; i < nodes.size(); i++) {
 		auto &node = nodes[i].get();
+		names.owner = nullptr;
 		if (node.type == QueryNodeType::SET_OPERATION_NODE) {
 			for (auto &child : node.Cast<SetOperationNode>().children) {
 				nodes.emplace_back(*child);
 			}
 		} else if (node.type == QueryNodeType::SELECT_NODE) {
+			names.owner = node.Cast<SelectNode>();
 			for (auto &expr : node.Cast<SelectNode>().select_list) {
 				if (NeedsExpandedName(*expr)) {
 					if (!shared && i != 0) {
@@ -457,11 +493,12 @@ static void LowerNameScope(QueryNode &root, ExpandedNameEncoding encoding, bool 
 	}
 }
 
-static void LowerExpandedNames(const reference_set_t<QueryNode> &roots, ExpandedNameEncoding encoding) {
+static void LowerExpandedNames(const reference_set_t<QueryNode> &roots, ExpandedNameEncoding encoding,
+                               ExpansionScope scope = {}) {
 	for (auto &root : roots) {
 		if (encoding == ExpandedNameEncoding::SHARED_VIEW ||
 		    encoding == ExpandedNameEncoding::VIEW_WITHOUT_SUBQUERY_KEYS) {
-			LowerNameScope(root, encoding, true);
+			LowerNameScope(root, encoding, true, scope);
 			continue;
 		}
 		// Resolve parent modifiers before lowering each leaf in its own namespace.
@@ -477,7 +514,7 @@ static void LowerExpandedNames(const reference_set_t<QueryNode> &roots, Expanded
 					continue;
 				}
 			}
-			LowerNameScope(node, encoding, false);
+			LowerNameScope(node, encoding, false, scope);
 		}
 	}
 }
@@ -511,15 +548,38 @@ void LowerViewNamesWithoutSubqueryKeys(QueryNode &query, bool output_names_used)
 	LowerViewNameExpressions(query, output_names_used, ExpandedNameEncoding::VIEW_WITHOUT_SUBQUERY_KEYS);
 }
 
-void QuantifiedListJson::Prepare(QueryNode &query) {
+void QuantifiedListJson::Prepare(QueryNode &query, const Resolver &resolve) {
+	reference_set_t<const SelectNode> shadowed;
+	vector<reference<QueryNode>> with_clauses;
 	reference_set_t<QueryNode> roots;
 	ParsedExpressionIterator::EnumerateQueryNodes(query, [&](QueryNode &node) {
+		if (!node.cte_map.map.empty()) {
+			with_clauses.emplace_back(node);
+		}
 		if (node.type == QueryNodeType::SELECT_NODE && NeedsExpandedNames(node.Cast<SelectNode>())) {
 			roots.insert(node);
 		}
 		CollectSetOperation(node, roots);
 	});
-	LowerExpandedNames(roots, ExpandedNameEncoding::JSON);
+	if (roots.empty()) {
+		return;
+	}
+	// A visible CTE can shadow a catalog relation only inside its own subtree.
+	for (auto &ancestor : with_clauses) {
+		auto &ctes = ancestor.get().cte_map.map;
+		ParsedExpressionIterator::EnumerateQueryNodes(ancestor.get(), [&](QueryNode &node) {
+			if (node.type != QueryNodeType::SELECT_NODE) {
+				return;
+			}
+			auto &select = node.Cast<SelectNode>();
+			auto &source = select.from_table;
+			if (source && source->type == TableReferenceType::BASE_TABLE &&
+			    ctes.find(source->Cast<BaseTableRef>().Table()) != ctes.end()) {
+				shadowed.insert(select);
+			}
+		});
+	}
+	LowerExpandedNames(roots, ExpandedNameEncoding::JSON, {&resolve, &shadowed});
 }
 
 static bool ReferencesMacroParameter(const ParsedExpression &expr, const identifier_set_t &parameters,

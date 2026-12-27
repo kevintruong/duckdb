@@ -1,0 +1,183 @@
+# name: test/sql/json/test_quantified_expansion_scope.test
+# description: Match quantified keys against the visible expansion in the owning SELECT
+# group: [json]
+
+require json
+
+statement ok
+SET storage_compatibility_version='v2.0.0'
+
+# A list selector and its concrete grouping key
+query T
+SELECT * FROM json_execute_serialized_sql(json_serialize_sql(
+    'SELECT greatest(*COLUMNS([''i''])) = ANY(SELECT (1 = ANY(NULL::INT[]))::INT)
+     FROM (VALUES (1,2)) t(i,j) GROUP BY greatest(i) = ANY(SELECT (1 = ANY(NULL::INT[]))::INT)'))
+----
+NULL
+
+# A constant regex expression
+query T
+SELECT * FROM json_execute_serialized_sql(json_serialize_sql(
+    'SELECT greatest(*COLUMNS(''i'' || '''')) = ANY(SELECT (1 = ANY(NULL::INT[]))::INT)
+     FROM (VALUES (1,2)) t(i,j) GROUP BY greatest(i) = ANY(SELECT (1 = ANY(NULL::INT[]))::INT)'))
+----
+NULL
+
+# A keyword lambda
+query T
+SELECT * FROM json_execute_serialized_sql(json_serialize_sql(
+    'SELECT greatest(*COLUMNS(lambda c: c = ''i'')) = ANY(SELECT (1 = ANY(NULL::INT[]))::INT)
+     FROM (VALUES (1,2)) t(i,j) GROUP BY greatest(i) = ANY(SELECT (1 = ANY(NULL::INT[]))::INT)'))
+----
+NULL
+
+# A strict subset is an independent ordering key
+statement ok
+SET VARIABLE key_json = json_serialize_sql(
+    'SELECT i, coalesce(*COLUMNS(''i|j'')) = ANY(SELECT (1 = ANY(NULL::INT[]))::INT)
+     FROM (VALUES (0,0),(1,2)) t(i,j) ORDER BY coalesce(i) = ANY(SELECT (1 = ANY(NULL::INT[]))::INT), i')
+
+query I
+SELECT len(regexp_extract_all(getvariable('key_json')::VARCHAR, 'list_syntax_v1'))
+----
+1
+
+query I
+SELECT i FROM json_execute_serialized_sql(replace(getvariable('key_json')::VARCHAR,
+    '"list_syntax_v1":true', '"list_syntax_v1":false')::JSON)
+----
+0
+1
+
+# A repeated argument cannot replace one selected column
+statement ok
+SET VARIABLE key_json = json_serialize_sql(
+    'SELECT i, coalesce(*COLUMNS(''i'')) = ANY(SELECT (1 = ANY(NULL::INT[]))::INT)
+     FROM (VALUES (0,0),(1,2)) t(i,j) ORDER BY coalesce(i,i) = ANY(SELECT (1 = ANY(NULL::INT[]))::INT), i')
+
+query I
+SELECT len(regexp_extract_all(getvariable('key_json')::VARCHAR, 'list_syntax_v1'))
+----
+1
+
+query I
+SELECT i FROM json_execute_serialized_sql(replace(getvariable('key_json')::VARCHAR,
+    '"list_syntax_v1":true', '"list_syntax_v1":false')::JSON)
+----
+0
+1
+
+# Reordering the arguments changes the key
+statement ok
+SET VARIABLE key_json = json_serialize_sql(
+    'SELECT i, coalesce(*COLUMNS(''i|j'')) = ANY(SELECT (1 = ANY(NULL::INT[]))::INT)
+     FROM (VALUES (0,0),(1,2)) t(i,j) ORDER BY coalesce(j,i) = ANY(SELECT (1 = ANY(NULL::INT[]))::INT), i')
+
+query I
+SELECT len(regexp_extract_all(getvariable('key_json')::VARCHAR, 'list_syntax_v1'))
+----
+1
+
+query I
+SELECT i FROM json_execute_serialized_sql(replace(getvariable('key_json')::VARCHAR,
+    '"list_syntax_v1":true', '"list_syntax_v1":false')::JSON)
+----
+0
+1
+
+# The same SQL expands differently after a view changes
+statement ok
+CREATE VIEW scope_source AS SELECT i FROM (VALUES (0,0),(1,2)) t(i,j)
+
+statement ok
+SET VARIABLE key_json = json_serialize_sql(
+    'SELECT i, coalesce(*COLUMNS(''i|j'')) = ANY(SELECT (1 = ANY(NULL::INT[]))::INT)
+     FROM scope_source ORDER BY coalesce(i) = ANY(SELECT (1 = ANY(NULL::INT[]))::INT), i')
+
+query I
+SELECT len(regexp_extract_all(getvariable('key_json')::VARCHAR, 'list_syntax_v1'))
+----
+2
+
+statement ok
+CREATE OR REPLACE VIEW scope_source AS SELECT * FROM (VALUES (0,0),(1,2)) t(i,j)
+
+statement ok
+SET VARIABLE key_json = json_serialize_sql(
+    'SELECT i, coalesce(*COLUMNS(''i|j'')) = ANY(SELECT (1 = ANY(NULL::INT[]))::INT)
+     FROM scope_source ORDER BY coalesce(i) = ANY(SELECT (1 = ANY(NULL::INT[]))::INT), i')
+
+query I
+SELECT len(regexp_extract_all(getvariable('key_json')::VARCHAR, 'list_syntax_v1'))
+----
+1
+
+query I
+SELECT i FROM json_execute_serialized_sql(replace(getvariable('key_json')::VARCHAR,
+    '"list_syntax_v1":true', '"list_syntax_v1":false')::JSON)
+----
+0
+1
+
+# A CTE shadows a table of the same name only in its own scope
+statement ok
+CREATE TABLE key_input(i INT, j INT)
+
+query I
+SELECT len(regexp_extract_all(json_serialize_sql(
+    'WITH other AS (SELECT 42)
+     SELECT coalesce(*COLUMNS(''i|j'')) = ANY(SELECT (1 = ANY(NULL::INT[]))::INT)
+     FROM key_input ORDER BY coalesce(i) = ANY(SELECT (1 = ANY(NULL::INT[]))::INT)')::VARCHAR, 'list_syntax_v1'))
+----
+1
+
+query I
+SELECT len(regexp_extract_all(json_serialize_sql(
+    'WITH key_input AS (SELECT 0 AS i)
+     SELECT coalesce(*COLUMNS(''i|j'')) = ANY(SELECT (1 = ANY(NULL::INT[]))::INT)
+     FROM key_input ORDER BY coalesce(i) = ANY(SELECT (1 = ANY(NULL::INT[]))::INT)')::VARCHAR, 'list_syntax_v1'))
+----
+2
+
+statement ok
+CREATE VIEW key_view(i, j) AS SELECT 0 AS a, 0 AS b
+
+query I
+SELECT len(regexp_extract_all(json_serialize_sql(
+    'SELECT coalesce(*COLUMNS(''i|j'')) = ANY(SELECT (1 = ANY(NULL::INT[]))::INT)
+     FROM key_view ORDER BY coalesce(i) = ANY(SELECT (1 = ANY(NULL::INT[]))::INT)')::VARCHAR, 'list_syntax_v1'))
+----
+1
+
+query I
+SELECT len(regexp_extract_all(json_serialize_sql(
+    'SELECT coalesce(*COLUMNS(''i'')) = ANY(SELECT (1 = ANY(NULL::INT[]))::INT)
+     FROM (VALUES (0,1)) t(i,i) ORDER BY coalesce(i) = ANY(SELECT (1 = ANY(NULL::INT[]))::INT)')::VARCHAR, 'list_syntax_v1'))
+----
+1
+
+# Serialization must still accept unbound SQL and leave volatile expressions unevaluated
+query T
+SELECT json_serialize_sql(
+    'SELECT coalesce(*COLUMNS(''i'')) = ANY(SELECT (1 = ANY(NULL::INT[]))::INT)
+     FROM missing_input ORDER BY coalesce(i) = ANY(SELECT (1 = ANY(NULL::INT[]))::INT)') ->> 'error'
+----
+false
+
+statement ok
+CREATE SEQUENCE key_seq
+
+query T
+SELECT json_serialize_sql(
+    'SELECT coalesce(*COLUMNS(nextval(''key_seq'')::VARCHAR)) = ANY(SELECT (1 = ANY(NULL::INT[]))::INT)
+     FROM (VALUES (0,0)) t(i,j) ORDER BY coalesce(i) = ANY(SELECT (1 = ANY(NULL::INT[]))::INT)') ->> 'error'
+----
+false
+
+query I
+SELECT nextval('key_seq')
+----
+1
+
+statement ok
+RESET storage_compatibility_version
