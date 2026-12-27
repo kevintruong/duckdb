@@ -501,6 +501,9 @@ public:
 	TrySubqueryPlanIndexes &GetTrySubqueryPlanIndexesMutable();
 
 	StatementProperties &GetStatementProperties();
+	//! Resolve a simple COLUMNS selector from visible names without binding the source query.
+	DUCKDB_API static vector<Identifier> TryExpandColumnNames(ClientContext &context, const SelectNode &select,
+	                                                          const StarExpression &star, bool allow_catalog);
 	static void ReplaceStarExpression(unique_ptr<ParsedExpression> &expr, unique_ptr<ParsedExpression> &replacement);
 	static string ReplaceColumnsAlias(const string &alias, const string &column_name,
 	                                  optional_ptr<duckdb_re2::RE2> regex);

@@ -1,5 +1,14 @@
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/planner/table_binding.hpp"
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/entry_lookup_info.hpp"
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
+#include "duckdb/parser/tableref/basetableref.hpp"
+#include "duckdb/parser/tableref/expressionlistref.hpp"
+#include "duckdb/parser/tableref/subqueryref.hpp"
+#include "duckdb/parser/expression/comparison_expression.hpp"
 #include "duckdb/parser/expression/star_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
@@ -683,6 +692,153 @@ void Binder::ExpandStarExpression(unique_ptr<ParsedExpression> expr,
 			}
 		}
 		new_select_list.push_back(std::move(new_expr));
+	}
+}
+
+// Never bind the input statement or invoke a user function to serialize a COLUMNS expression.
+static bool IsColumnString(const ParsedExpression &expr) {
+	return expr.GetExpressionClass() == ExpressionClass::CONSTANT &&
+	       expr.Cast<ConstantExpression>().GetLiteral().kind == LiteralKind::STRING;
+}
+
+static bool PrepareColumnSelector(ParsedExpression &expr) {
+	if (IsColumnString(expr)) {
+		return true;
+	}
+	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return false;
+	}
+	auto &fn = expr.Cast<FunctionExpression>();
+	if (fn.GetQualifiedName().Path().size() != 1 || fn.Filter() || (fn.OrderBy() && !fn.OrderBy()->orders.empty()) ||
+	    fn.Distinct() || fn.ExportState()) {
+		return false;
+	}
+	auto &args = fn.GetArguments();
+	if (fn.FunctionName() == "list_value" || fn.FunctionName() == "||") {
+		if (args.empty() || (fn.FunctionName() == "||" && args.size() != 2)) {
+			return false;
+		}
+		for (auto &arg : args) {
+			if (arg.HasName() || !IsColumnString(arg.GetExpression())) {
+				return false;
+			}
+		}
+	} else if (fn.FunctionName() == "list_filter" && args.size() == 2 &&
+	           StarExpression::IsStar(args[0].GetExpression()) &&
+	           args[1].GetExpression().GetExpressionClass() == ExpressionClass::LAMBDA) {
+		auto &lambda = args[1].GetExpression().Cast<LambdaExpression>();
+		if (lambda.GetLambdaSyntaxType() != LambdaSyntaxType::LAMBDA_KEYWORD ||
+		    lambda.Right().GetExpressionType() != ExpressionType::COMPARE_EQUAL) {
+			return false;
+		}
+		auto &cmp = lambda.Right().Cast<ComparisonExpression>();
+		if (cmp.Left().GetExpressionClass() != ExpressionClass::COLUMN_REF || !IsColumnString(cmp.Right()) ||
+		    !lambda.Left().Equals(cmp.Left())) {
+			return false;
+		}
+	} else {
+		return false;
+	}
+	fn.SetQualifiedName(SYSTEM_CATALOG, DEFAULT_SCHEMA, fn.FunctionName());
+	return true;
+}
+
+static vector<Identifier> ExpansionSourceNames(ClientContext &context, const TableRef &source, bool allow_catalog,
+                                               Identifier &alias) {
+	alias = source.alias;
+	if (source.type == TableReferenceType::EXPRESSION_LIST || source.type == TableReferenceType::SUBQUERY) {
+		auto ref = optional_ptr<const TableRef>(source);
+		if (source.type == TableReferenceType::SUBQUERY) {
+			auto &query = *source.Cast<SubqueryRef>().subquery->node;
+			if (query.type != QueryNodeType::SELECT_NODE) {
+				return {};
+			}
+			auto &child = query.Cast<SelectNode>();
+			if (child.select_list.size() != 1 || !StarExpression::IsStar(*child.select_list.front())) {
+				return {};
+			}
+			ref = child.from_table.get();
+		}
+		if (!ref || ref->type != TableReferenceType::EXPRESSION_LIST) {
+			return {};
+		}
+		auto &values = ref->Cast<ExpressionListRef>().values;
+		if (values.empty() || values.front().size() != source.column_name_alias.size()) {
+			return {};
+		}
+		return BindContext::AliasColumnNames(alias, source.column_name_alias, {});
+	}
+	if (!allow_catalog || source.type != TableReferenceType::BASE_TABLE) {
+		return {};
+	}
+	auto &base = source.Cast<BaseTableRef>();
+	if (base.at_clause || base.GetQualifiedName().Path().size() != 1) {
+		return {};
+	}
+	auto entry = Catalog::GetEntry(context, EntryLookupInfo(CatalogType::TABLE_ENTRY, base.GetQualifiedName()),
+	                               OnEntryNotFound::RETURN_NULL);
+	if (!entry) {
+		return {};
+	}
+	if (!alias.IsSet()) {
+		alias = base.Table();
+	}
+	vector<Identifier> names;
+	auto aliases = source.column_name_alias;
+	if (entry->type == CatalogType::VIEW_ENTRY) {
+		auto &view = entry->Cast<ViewCatalogEntry>();
+		auto info = view.GetColumnInfo();
+		if (!info) {
+			return {};
+		}
+		names = info->names;
+		// FROM aliases override the corresponding view aliases.
+		for (idx_t i = aliases.size(); i < view.aliases.size(); i++) {
+			aliases.push_back(view.aliases[i]);
+		}
+	} else if (entry->type == CatalogType::TABLE_ENTRY) {
+		for (auto &column : entry->Cast<TableCatalogEntry>().GetColumns().Logical()) {
+			names.push_back(column.Name());
+		}
+	}
+	return BindContext::AliasColumnNames(alias, names, aliases);
+}
+
+vector<Identifier> Binder::TryExpandColumnNames(ClientContext &context, const SelectNode &select,
+                                                const StarExpression &star, bool allow_catalog) {
+	if (!select.from_table || !star.ReplaceList().empty() || !star.RenameList().empty()) {
+		return {};
+	}
+	auto copy = star.Copy();
+	auto &selector = copy->Cast<StarExpression>().ExpressionMutable();
+	if (selector && !PrepareColumnSelector(*selector)) {
+		return {};
+	}
+	try {
+		Identifier alias;
+		auto names = ExpansionSourceNames(context, *select.from_table, allow_catalog, alias);
+		if (names.empty() || !alias.IsSet()) {
+			return {};
+		}
+		auto binder = Binder::CreateBinder(context);
+		binder->bind_context.AddGenericBinding(binder->GenerateTableIndex(), alias, names,
+		                                       vector<LogicalType>(names.size(), LogicalType::SQLNULL));
+		vector<unique_ptr<ParsedExpression>> expanded;
+		binder->ExpandStarExpression(std::move(copy), expanded);
+		vector<Identifier> result;
+		for (auto &expr : expanded) {
+			if (expr->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+				return {};
+			}
+			result.push_back(expr->Cast<ColumnRefExpression>().GetColumnName());
+		}
+		return result;
+	} catch (std::exception &ex) {
+		auto type = ErrorData(ex).Type();
+		if (type != ExceptionType::BINDER && type != ExceptionType::CATALOG && type != ExceptionType::INVALID_INPUT) {
+			throw;
+		}
+		return {};
 	}
 }
 
