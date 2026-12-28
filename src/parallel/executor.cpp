@@ -117,12 +117,15 @@ void Executor::ScheduleEventsInternal(ScheduleEventData &event_data) {
 			ScheduleRuntimeFilters(*schedule);
 		}
 	}
-	events.reserve(schedule->stages.size());
-	for (auto &stage : schedule->stages) {
-		events.push_back(CreatePipelineScheduleEvent(stage, event_data.initial_schedule));
-	}
+	// Construct grouped scan events first, then fill the remaining stages in schedule order.
+	events.resize(schedule->stages.size());
 	if (event_data.initial_schedule) {
 		PipelineEvent::GroupScanEvents(*schedule, events, TaskScheduler::GetScheduler(context).NumberOfThreads());
+	}
+	for (idx_t i = 0; i < schedule->stages.size(); i++) {
+		if (!events[i]) {
+			events[i] = CreatePipelineScheduleEvent(schedule->stages[i], event_data.initial_schedule);
+		}
 	}
 	for (idx_t stage_idx = 0; stage_idx < schedule->stages.size(); stage_idx++) {
 		for (auto dependency : schedule->stages[stage_idx].dependencies) {
