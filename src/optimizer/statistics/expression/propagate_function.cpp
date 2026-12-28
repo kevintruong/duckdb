@@ -3,6 +3,7 @@
 
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/function/arg_properties.hpp"
+#include "duckdb/planner/expression/bound_case_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
@@ -243,20 +244,47 @@ unique_ptr<BaseStatistics> StatisticsPropagator::PropagateFiniteMonotoneBounds(C
 	return PropagateMonotoneBounds(context, input.expr, input.child_stats);
 }
 
+unique_ptr<BaseStatistics> StatisticsPropagator::PropagateFallibilityProbe(unique_ptr<Expression> &expr) {
+	// SimplifyFallibleComparison already excluded volatility and barriers for the entire comparison.
+	if (!expr->CanThrow()) {
+		return PropagateExpression(expr);
+	}
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+		return PropagateExpression(expr->Cast<BoundCaseExpression>(), true);
+	}
+	if (expr->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return nullptr;
+	}
+	auto &func = expr->Cast<BoundFunctionExpression>();
+	if (!func.Function().HasStatisticsCallback()) {
+		return nullptr;
+	}
+	return PropagateExpression(func, expr, true);
+}
+
 unique_ptr<BaseStatistics> StatisticsPropagator::PropagateExpression(BoundFunctionExpression &func,
-                                                                     unique_ptr<Expression> &expr_ptr) {
+                                                                     unique_ptr<Expression> &expr_ptr,
+                                                                     bool probe_fallible) {
 	if (func.GetExpressionType() == ExpressionType::COMPARE_BETWEEN) {
 		return PropagateBetween(func, expr_ptr);
 	}
 	if (BoundComparisonExpression::IsComparison(func)) {
 		return PropagateComparison(func, expr_ptr);
 	}
+	if (mode == StatisticsPropagationMode::FILTER_SIMPLIFICATION && !probe_fallible && func.CanThrow()) {
+		// Keep fallible functions checked while later optimizers can still move expressions.
+		return nullptr;
+	}
 	vector<BaseStatistics> stats;
 	stats.reserve(func.GetChildren().size());
 	bool has_unresolved_input = false;
 	bool has_all_null_argument = false;
 	for (auto &child : func.GetChildrenMutable()) {
-		auto stat = PropagateExpression(child);
+		auto stat = probe_fallible ? PropagateFallibilityProbe(child) : PropagateExpression(child);
+		if (probe_fallible && !IsRemovable(*child)) {
+			// A parent callback can replace the expression. Prove its children safe first.
+			return nullptr;
+		}
 		has_all_null_argument = has_all_null_argument || HasNoValidValue(stat.get());
 		// an input whose type depends on an unresolved parameter has no statistics
 		if (!child->GetReturnType().IsComplete()) {
@@ -281,12 +309,15 @@ unique_ptr<BaseStatistics> StatisticsPropagator::PropagateExpression(BoundFuncti
 		removed_expressions = true;
 		return PropagateExpression(expr_ptr);
 	}
-	auto constant_stats = PropagateConstantInputs(context, func, stats);
-	if (constant_stats) {
-		return constant_stats;
+	// A fallibility probe needs the callback's error mode as well as its result bounds.
+	if (!probe_fallible) {
+		auto constant_stats = PropagateConstantInputs(context, func, stats);
+		if (constant_stats) {
+			return constant_stats;
+		}
 	}
 	if (func.Function().HasStatisticsCallback()) {
-		FunctionStatisticsInput input(func, func.BindInfoMutable(), stats, &expr_ptr, this);
+		FunctionStatisticsInput input(func, func.BindInfoMutable(), stats, &expr_ptr, this, probe_fallible);
 		return func.Function().GetStatisticsCallback()(context, input);
 	}
 	return PropagateMonotoneBounds(context, func, stats);
