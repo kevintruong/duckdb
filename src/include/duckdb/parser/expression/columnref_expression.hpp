@@ -39,6 +39,7 @@ public:
 	}
 
 	bool IsQualified() const;
+	bool IsPotentialAlias() const;
 	const Identifier &GetColumnName() const;
 	bool IsScalar() const override {
 		return false;

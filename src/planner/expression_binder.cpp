@@ -351,14 +351,7 @@ bool ExpressionBinder::IsUnnestFunction(const Identifier &function_name) {
 }
 
 bool ExpressionBinder::IsPotentialAlias(const ColumnRefExpression &colref) {
-	// traditional alias (unqualified), or qualified with table name "alias"
-	if (!colref.IsQualified()) {
-		return true;
-	}
-	if (colref.ColumnNames().size() == 2) {
-		return colref.ColumnNames()[0] == "alias";
-	}
-	return false;
+	return colref.IsPotentialAlias();
 }
 
 } // namespace duckdb

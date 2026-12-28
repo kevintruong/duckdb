@@ -146,3 +146,35 @@ SELECT ARRAY
    ORDER by 'hello world') AS new_array;
 ----
 ORDER BY non-integer literal has no effect
+
+# ORDER BY prefers an output alias over a column with the same name
+statement ok
+CREATE TABLE alias_order(a INTEGER, b INTEGER);
+
+statement ok
+INSERT INTO alias_order VALUES (1, 100), (3, 1), (2, 50);
+
+query II
+SELECT ARRAY(SELECT a + 1 AS b FROM alias_order ORDER BY b),
+       ARRAY(SELECT a + 1 AS b FROM alias_order ORDER BY B LIMIT 2);
+----
+[2, 3, 4]	[2, 3]
+
+# Qualified columns and names inside expressions still refer to the input
+query III
+SELECT ARRAY(SELECT a + 1 AS b FROM alias_order t ORDER BY t.b),
+       ARRAY(SELECT a + 1 AS c FROM alias_order ORDER BY b),
+       ARRAY(SELECT a + 1 AS b FROM alias_order ORDER BY b + 0);
+----
+[4, 3, 2]	[4, 3, 2]	[4, 3, 2]
+
+query I
+SELECT ARRAY(SELECT x AS y FROM (VALUES ('a', 'z'), ('B', 'a')) t(x, y) ORDER BY y COLLATE nocase);
+----
+[a, B]
+
+# An extra sort column would also make otherwise identical rows distinct
+query I
+SELECT ARRAY(SELECT DISTINCT a % 2 AS b FROM alias_order ORDER BY b);
+----
+[0, 1]

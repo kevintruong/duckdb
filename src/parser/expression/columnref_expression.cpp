@@ -48,6 +48,10 @@ bool ColumnRefExpression::IsQualified() const {
 	return column_names.size() > 1;
 }
 
+bool ColumnRefExpression::IsPotentialAlias() const {
+	return !IsQualified() || (column_names.size() == 2 && column_names[0] == "alias");
+}
+
 const Identifier &ColumnRefExpression::GetColumnName() const {
 	D_ASSERT(!column_names.empty());
 	// the column name is always the last component

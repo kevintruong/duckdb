@@ -564,6 +564,25 @@ static bool IsPositionAfterFirstColumn(const ParsedExpression &expr) {
 	}
 }
 
+static bool TryResolveArrayOrderAlias(unique_ptr<ParsedExpression> &order, const ParsedExpression &column) {
+	if (!column.HasAlias()) {
+		return false;
+	}
+	auto &key = order->GetExpressionClass() == ExpressionClass::COLLATE
+	                ? order->Cast<CollateExpression>().ChildMutable()
+	                : order;
+	if (key->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+		return false;
+	}
+	auto &ref = key->Cast<ColumnRefExpression>();
+	if (!ref.IsPotentialAlias() || ref.GetColumnName() != column.GetAlias()) {
+		return false;
+	}
+	// In the SELECT list a source column would take precedence over the ORDER BY alias.
+	key = make_uniq<PositionalReferenceExpression>(1ULL);
+	return true;
+}
+
 // a position in an ARRAY subquery is a column of the subquery, not a sort key that is pushed into its select list
 static void CheckArraySubqueryPositions(const SelectNode &select) {
 	auto &column = *select.select_list[0];
@@ -659,6 +678,9 @@ PEGTransformerFactory::TransformArrayParensSelect(PEGTransformer &transformer,
 					order.expression = make_uniq<PositionalReferenceExpression>(positional_index);
 				}
 			} else if (sub_select) {
+				if (TryResolveArrayOrderAlias(order.expression, *sub_select->select_list[0])) {
+					continue;
+				}
 				// if we have a SELECT we can push the ORDER BY clause into the SELECT list and reference it
 				auto alias = "__array_internal_idx_" + to_string(++array_idx);
 				order.expression->SetAlias(Identifier(alias));
