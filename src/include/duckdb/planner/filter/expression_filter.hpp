@@ -87,6 +87,8 @@ public:
 	static FilterPropagateResult
 	CheckExpressionStatistics(optional_ptr<ClientContext> context_p, const Expression &expr,
 	                          const vector<optional_ptr<const BaseStatistics>> &input_stats);
+	//! A pruning callback may discharge its own predicate, but never a throwing argument.
+	static bool CanPruneWithCallback(const Expression &expr);
 	//! Prove row truth without treating optional pruning hints as required predicates.
 	static FilterPropagateResult CheckRowStatistics(optional_ptr<ClientContext> context, const Expression &expression,
 	                                                const BaseStatistics &stats);
@@ -146,6 +148,9 @@ public:
 	unique_ptr<Expression> ToExpression(const Expression &column) const override;
 	//! Convert visible scan-input references to logical bindings using the declared scan projections.
 	unique_ptr<Expression> ToExpression(const LogicalGet &get, array_ptr<const ProjectionIndex> columns) const;
+	//! Check whether a logical expression matches this scan filter without copying or rebinding when possible.
+	bool MatchesExpression(const Expression &logical, const LogicalGet &get,
+	                       array_ptr<const ProjectionIndex> columns) const;
 	//! Normalize a unary filter and its optional predicates to the scan column.
 	//! Typed callers must first validate and convert visible logical inputs to scan references.
 	static void BindToColumn(unique_ptr<Expression> &expression, optional_ptr<const LogicalType> column_type);

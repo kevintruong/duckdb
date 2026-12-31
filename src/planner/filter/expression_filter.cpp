@@ -887,6 +887,24 @@ static FilterPropagateResult CheckBoolStatistics(const BaseStatistics &stats, bo
 	return stats.CanHaveNull() ? FilterPropagateResult::FILTER_TRUE_OR_NULL : FilterPropagateResult::FILTER_ALWAYS_TRUE;
 }
 
+bool ExpressionFilter::CanPruneWithCallback(const Expression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION || BoundComparisonExpression::IsComparison(expr) ||
+	    expr.GetExpressionType() == ExpressionType::COMPARE_BETWEEN) {
+		return false;
+	}
+	auto &function = expr.Cast<BoundFunctionExpression>();
+	if (!function.Function().HasFilterPruneCallback() || expr.HasParameter() ||
+	    ContainsInternalTableFilterFunction(expr)) {
+		return false;
+	}
+	for (auto &child : function.GetChildren()) {
+		if (child->CanThrow()) {
+			return false;
+		}
+	}
+	return true;
+}
+
 static FilterPropagateResult CheckFunctionStatistics(optional_ptr<ClientContext> context_p,
                                                      const BoundFunctionExpression &func_expr,
                                                      const FilterStatisticsView &input_stats) {
@@ -1503,6 +1521,61 @@ unique_ptr<Expression> ExpressionFilter::ToExpression(const LogicalGet &get,
 		    }
 		    return std::move(result);
 	    });
+}
+
+static bool MatchesScanExpression(const Expression &logical, const Expression &scan, const LogicalGet &get,
+                                  array_ptr<const ProjectionIndex> columns) {
+	if (scan.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+		if (logical.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+		    logical.GetReturnType() != scan.GetReturnType()) {
+			return false;
+		}
+		auto &ref = scan.Cast<BoundReferenceExpression>();
+		auto &colref = logical.Cast<BoundColumnRefExpression>();
+		return ref.Index() < columns.size() && colref.Depth() == 0 &&
+		       colref.Binding() == ColumnBinding(get.table_index, columns[ref.Index()]);
+	}
+	if (logical.GetExpressionClass() != scan.GetExpressionClass() ||
+	    logical.GetExpressionType() != scan.GetExpressionType() || logical.GetReturnType() != scan.GetReturnType()) {
+		return false;
+	}
+	auto match_children = [&](const vector<unique_ptr<Expression>> &logical_children,
+	                          const vector<unique_ptr<Expression>> &scan_children) {
+		if (logical_children.size() != scan_children.size()) {
+			return false;
+		}
+		for (idx_t i = 0; i < scan_children.size(); i++) {
+			if (!MatchesScanExpression(*logical_children[i], *scan_children[i], get, columns)) {
+				return false;
+			}
+		}
+		return true;
+	};
+	switch (scan.GetExpressionClass()) {
+	case ExpressionClass::BOUND_CONSTANT:
+	case ExpressionClass::BOUND_PARAMETER:
+		return logical.Equals(scan);
+	case ExpressionClass::BOUND_FUNCTION: {
+		auto &logical_function = logical.Cast<BoundFunctionExpression>();
+		auto &scan_function = scan.Cast<BoundFunctionExpression>();
+		return logical_function.Function() == scan_function.Function() &&
+		       FunctionData::Equals(logical_function.BindInfo().get(), scan_function.BindInfo().get()) &&
+		       match_children(logical_function.GetChildren(), scan_function.GetChildren());
+	}
+	case ExpressionClass::BOUND_OPERATOR:
+		return match_children(logical.Cast<BoundOperatorExpression>().GetChildren(),
+		                      scan.Cast<BoundOperatorExpression>().GetChildren());
+	case ExpressionClass::BOUND_CONJUNCTION:
+		return match_children(logical.Cast<BoundConjunctionExpression>().GetChildren(),
+		                      scan.Cast<BoundConjunctionExpression>().GetChildren());
+	default:
+		return false;
+	}
+}
+
+bool ExpressionFilter::MatchesExpression(const Expression &logical, const LogicalGet &get,
+                                         array_ptr<const ProjectionIndex> columns) const {
+	return MatchesScanExpression(logical, *expr, get, columns) || logical.Equals(*ToExpression(get, columns));
 }
 
 bool ExpressionFilter::Equals(const ExpressionFilter &other_p) const {

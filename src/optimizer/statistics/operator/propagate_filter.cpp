@@ -1,5 +1,6 @@
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/function/scalar/generic_common.hpp"
+#include "duckdb/function/scalar/generic_functions.hpp"
 #include "duckdb/main/settings/debug.hpp"
 #include "duckdb/optimizer/statistics_propagator.hpp"
 #include "duckdb/planner/expression/bound_between_expression.hpp"
@@ -49,21 +50,6 @@ void StatisticsPropagator::SetNumericMax(BaseStatistics &stats, const Value &val
 	}
 }
 
-bool StatisticsPropagator::ExpressionIsConstant(Expression &expr, const Value &val) {
-	Value expr_value;
-	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
-		expr_value = expr.Cast<BoundConstantExpression>().GetValue();
-	} else if (expr.IsFoldable()) {
-		if (!ExpressionExecutor::TryEvaluateScalar(context, expr, expr_value)) {
-			return false;
-		}
-	} else {
-		return false;
-	}
-	D_ASSERT(expr_value.type() == val.type());
-	return Value::NotDistinctFrom(expr_value, val);
-}
-
 bool StatisticsPropagator::ExpressionIsConstantOrNull(Expression &expr, const Value &val) {
 	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
 		return false;
@@ -98,14 +84,16 @@ void StatisticsPropagator::UpdateFilterStatistics(BaseStatistics &stats, Express
 	case ExpressionType::COMPARE_LESSTHAN:
 	case ExpressionType::COMPARE_LESSTHANOREQUALTO:
 		// X < constant OR X <= constant
-		// max becomes the constant
-		SetNumericMax(stats, constant);
+		if (constant < NumericMax(stats)) {
+			SetNumericMax(stats, constant);
+		}
 		break;
 	case ExpressionType::COMPARE_GREATERTHAN:
 	case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
 		// X > constant OR X >= constant
-		// min becomes the constant
-		SetNumericMin(stats, constant);
+		if (constant > NumericMin(stats)) {
+			SetNumericMin(stats, constant);
+		}
 		break;
 	case ExpressionType::COMPARE_EQUAL:
 		// X = constant
@@ -260,23 +248,37 @@ void StatisticsPropagator::UpdateFilterStatistics(const Expression &condition) {
 	}
 }
 
-FilterPropagateResult StatisticsPropagator::ClassifyFilter(Expression &condition) {
-	if (ExpressionIsConstant(condition, Value::BOOLEAN(true))) {
-		return FilterPropagateResult::FILTER_ALWAYS_TRUE;
-	}
-
-	if (ExpressionIsConstantOrNull(condition, Value::BOOLEAN(true))) {
-		return FilterPropagateResult::FILTER_TRUE_OR_NULL;
-	}
-
-	if (ExpressionIsConstant(condition, Value::BOOLEAN(false))) {
-		return FilterPropagateResult::FILTER_ALWAYS_FALSE;
-	} else if (ExpressionIsConstantOrNull(condition, Value::BOOLEAN(false)) ||
-	           ExpressionIsConstant(condition, Value(LogicalType::BOOLEAN))) {
+static FilterPropagateResult ClassifyConstantBoolean(const Value &val) {
+	D_ASSERT(val.type() == LogicalType::BOOLEAN);
+	if (val.IsNull()) {
 		// a condition that is always NULL rejects every row too
 		return FilterPropagateResult::FILTER_FALSE_OR_NULL;
 	}
+	return BooleanValue::Get(val) ? FilterPropagateResult::FILTER_ALWAYS_TRUE
+	                              : FilterPropagateResult::FILTER_ALWAYS_FALSE;
+}
 
+FilterPropagateResult StatisticsPropagator::ClassifyFilter(Expression &condition) {
+	if (condition.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		return ClassifyConstantBoolean(condition.Cast<BoundConstantExpression>().GetValue());
+	}
+	if (condition.IsFoldable()) {
+		Value expr_value;
+		if (ExpressionExecutor::TryEvaluateScalar(context, condition, expr_value)) {
+			return ClassifyConstantBoolean(expr_value);
+		}
+	}
+	if (condition.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto &bound_function = condition.Cast<BoundFunctionExpression>();
+		if (bound_function.Function().GetName() == ConstantOrNullFun::Name) {
+			if (ConstantOrNull::IsConstantOrNull(bound_function, Value::BOOLEAN(true))) {
+				return FilterPropagateResult::FILTER_TRUE_OR_NULL;
+			}
+			if (ConstantOrNull::IsConstantOrNull(bound_function, Value::BOOLEAN(false))) {
+				return FilterPropagateResult::FILTER_FALSE_OR_NULL;
+			}
+		}
+	}
 	return FilterPropagateResult::NO_PRUNING_POSSIBLE;
 }
 
@@ -304,17 +306,23 @@ bool StatisticsPropagator::SimplifyFilter(unique_ptr<Expression> &condition) {
 		auto &child = children[child_idx];
 		changed |= SimplifyFilter(child);
 
-		const auto is_true = ExpressionIsConstant(*child, Value::BOOLEAN(true));
-		const auto is_false = ExpressionIsConstant(*child, Value::BOOLEAN(false));
-		const auto is_false_or_null = ExpressionIsConstantOrNull(*child, Value::BOOLEAN(false));
-		if ((is_and && (is_false || is_false_or_null)) || (!is_and && is_true)) {
+		const auto result = ClassifyFilter(*child);
+		const auto is_true = result == FilterPropagateResult::FILTER_ALWAYS_TRUE;
+		const auto never_true = result == FilterPropagateResult::FILTER_ALWAYS_FALSE ||
+		                        (result == FilterPropagateResult::FILTER_FALSE_OR_NULL && !child->IsFoldable());
+		if ((is_and && never_true) || (!is_and && is_true)) {
 			condition = make_uniq<BoundConstantExpression>(Value::BOOLEAN(!is_and));
 			return true;
 		}
-		if ((is_and && is_true) || (!is_and && (is_false || is_false_or_null))) {
+		if ((is_and && is_true) || (!is_and && never_true)) {
 			children.erase_at(child_idx);
 			child_idx--;
 			changed = true;
+			continue;
+		}
+		if (!IsRemovable(*child)) {
+			// Later constants must not erase this effect.
+			break;
 		}
 	}
 	if (children.empty()) {
